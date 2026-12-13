@@ -12,20 +12,24 @@ use STS\Services\AdminActionLogger;
 use STS\Services\IdentityVerificationOutcome;
 use STS\Services\UserIdentityVerificationSuccessService;
 use STS\Support\AdminPagination;
+use STS\Support\UserSearchFilter;
 
 class MercadoPagoRejectedValidationController extends Controller
 {
     /**
      * GET /api/admin/mercado-pago-rejected-validations - list, newest first (user_id, name, nro_doc, reject_reason, created_at).
+     * Optional q: user name, email, nro_doc, phone (via UserSearchFilter); numeric q also matches rejection id or user_id.
      */
     public function index(Request $request): JsonResponse
     {
         $perPage = AdminPagination::resolvePerPage($request->query('per_page'));
         $page = AdminPagination::resolvePage($request->query('page'));
 
-        $paginator = MercadoPagoRejectedValidation::with('user:id,name,nro_doc,identity_validated')
-            ->orderBy('created_at', 'desc')
-            ->paginate($perPage, ['*'], 'page', $page);
+        $query = MercadoPagoRejectedValidation::with('user:id,name,nro_doc,identity_validated')
+            ->orderBy('created_at', 'desc');
+        $this->applySearchFilter($query, $request->query('q'));
+
+        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
 
         $items = collect($paginator->items())->map(function ($item) {
             return [
@@ -90,14 +94,6 @@ class MercadoPagoRejectedValidationController extends Controller
             ]);
             $item->approved_at = now();
             $item->approved_by = $admin->id;
-            app(IdentityVerificationOutcome::class)->emit([
-                'user_id' => $user->id,
-                'method' => IdentityVerificationOutcome::METHOD_MANUAL,
-                'name' => IdentityVerificationOutcome::NAME_SUCCEEDED,
-                'reason' => IdentityVerificationOutcome::REASON_APPROVED_FROM_MP_REJECTION,
-                'related_type' => 'mercado_pago_rejected_validations',
-                'related_id' => $item->id,
-            ]);
         } else {
             $user->identity_validated = false;
             $user->identity_validated_at = null;
@@ -106,6 +102,7 @@ class MercadoPagoRejectedValidationController extends Controller
             $user->identity_validation_reject_reason = null;
             $user->save();
         }
+        $this->emitReviewOutcome($item, (int) $user->id, $validated['action']);
 
         $item->save();
         $item->load(['user:id,name,nro_doc,email,identity_validated', 'approvedBy:id,name', 'reviewedBy:id,name']);
@@ -145,6 +142,45 @@ class MercadoPagoRejectedValidationController extends Controller
         $request->merge(['action' => 'approve', 'note' => '']);
 
         return $this->review($request, $id);
+    }
+
+    /**
+     * approve => succeeded, reject => failed, pending => info_requested (method manual, related to the MP rejection row).
+     */
+    private function emitReviewOutcome(MercadoPagoRejectedValidation $item, int $userId, string $action): void
+    {
+        [$name, $reason] = match ($action) {
+            'approve' => [IdentityVerificationOutcome::NAME_SUCCEEDED, IdentityVerificationOutcome::REASON_APPROVED_FROM_MP_REJECTION],
+            'reject' => [IdentityVerificationOutcome::NAME_FAILED, IdentityVerificationOutcome::REASON_REJECTED_FROM_MP_REJECTION],
+            default => [IdentityVerificationOutcome::NAME_INFO_REQUESTED, IdentityVerificationOutcome::REASON_PENDING_FROM_MP_REJECTION],
+        };
+
+        app(IdentityVerificationOutcome::class)->emit([
+            'user_id' => $userId,
+            'method' => IdentityVerificationOutcome::METHOD_MANUAL,
+            'name' => $name,
+            'reason' => $reason,
+            'related_type' => 'mercado_pago_rejected_validations',
+            'related_id' => $item->id,
+        ]);
+    }
+
+    private function applySearchFilter($query, mixed $q): void
+    {
+        if (! is_string($q) || trim($q) === '') {
+            return;
+        }
+
+        $search = trim($q);
+        $query->where(function ($builder) use ($query, $search) {
+            $builder->whereHas('user', function ($userQuery) use ($search) {
+                UserSearchFilter::apply($userQuery, $search);
+            });
+            if (ctype_digit($search)) {
+                $builder->orWhere($query->qualifyColumn('id'), (int) $search)
+                    ->orWhere($query->qualifyColumn('user_id'), (int) $search);
+            }
+        });
     }
 
     private function serializeItem(MercadoPagoRejectedValidation $item): array

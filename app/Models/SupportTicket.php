@@ -85,6 +85,7 @@ class SupportTicket extends Model
         'user_id',
         'type',
         'source',
+        'trip_id',
         'subject',
         'status',
         'priority',
@@ -175,20 +176,13 @@ class SupportTicket extends Model
 
     public function isAssignmentExpired(?int $timeoutMinutes = null): bool
     {
-        if ($this->assigned_to_user_id === null || $this->assigned_at === null) {
-            return false;
-        }
-
-        $minutes = $timeoutMinutes ?? (int) config('carpoolear.support_ticket_assignment_timeout_minutes', 10);
-
-        return $this->assigned_at->lte(now()->subMinutes($minutes));
+        return false;
     }
 
     public function hasActiveAssignment(?int $timeoutMinutes = null): bool
     {
         return $this->assigned_to_user_id !== null
-            && $this->assigned_at !== null
-            && ! $this->isAssignmentExpired($timeoutMinutes);
+            && $this->assigned_at !== null;
     }
 
     public static function countForUser(?int $userId): int
@@ -254,6 +248,20 @@ class SupportTicket extends Model
      * @param  list<int|string|null>  $userIds
      * @return array<int, int>
      */
+    /**
+     * Id of the excess-contribution ticket linked to the trip (any status), or null.
+     */
+    public static function excessContributionTicketIdForTrip(int $tripId): ?int
+    {
+        $id = static::query()
+            ->where('trip_id', $tripId)
+            ->where('type', 'excess_contribution')
+            ->orderBy('id')
+            ->value('id');
+
+        return $id === null ? null : (int) $id;
+    }
+
     public static function countsOpenExcessContributionByUserIds(array $userIds): array
     {
         $ids = [];

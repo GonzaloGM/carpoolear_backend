@@ -57,6 +57,7 @@ class Passenger extends Model
             'passenger_type',
             'request_state',
             'canceled_state',
+            'message_id',
         ];
     }
 
@@ -72,6 +73,7 @@ class Passenger extends Model
     {
         return [
             'trip_id' => 'integer',
+            'message_id' => 'integer',
             'payment_info' => 'array',
         ];
     }
@@ -86,6 +88,11 @@ class Passenger extends Model
         return $this->belongsTo('STS\Models\Trip', 'trip_id');
     }
 
+    public function message()
+    {
+        return $this->belongsTo(Message::class, 'message_id');
+    }
+
     public function isEligibleForRating(): bool
     {
         $requestState = (int) $this->request_state;
@@ -96,7 +103,10 @@ class Passenger extends Model
         }
 
         if ($requestState === self::STATE_CANCELED) {
-            return ! isset($this->canceled_state) || (int) $this->canceled_state !== self::CANCELED_REQUEST;
+            $canceledState = isset($this->canceled_state) ? (int) $this->canceled_state : null;
+
+            return $canceledState !== self::CANCELED_REQUEST
+                && $canceledState !== self::CANCELED_SYSTEM;
         }
 
         return true;

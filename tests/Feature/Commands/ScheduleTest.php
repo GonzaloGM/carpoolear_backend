@@ -54,6 +54,12 @@ class ScheduleTest extends TestCase
         $this->assertEquals('0 * * * *', $event->expression);
     }
 
+    public function test_close_finished_group_chats_is_scheduled_hourly()
+    {
+        $event = $this->findEvent('conversation:close-finished-group-chats');
+        $this->assertEquals('0 * * * *', $event->expression);
+    }
+
     // -- Every minute / every N minutes --
 
     public function test_rating_availables_is_scheduled_every_minute()
@@ -136,17 +142,20 @@ class ScheduleTest extends TestCase
         $this->assertEquals('America/Argentina/Buenos_Aires', $event->timezone);
     }
 
+    public function test_expired_messages_are_scheduled_daily_at530_am()
+    {
+        $event = $this->findEvent('messages:purge-expired');
+        $this->assertEquals('30 5 * * *', $event->expression);
+        $this->assertEquals('America/Argentina/Buenos_Aires', $event->timezone);
+        $this->assertStringContainsString('--limit=5000', $event->command);
+        $this->assertTrue($event->withoutOverlapping);
+        $this->assertSame(1440, $event->expiresAt);
+    }
+
     public function test_manual_identity_validation_remind_upload_photos_is_scheduled_daily_at8_pm()
     {
         $event = $this->findEvent('manual-identity-validation:remind-upload-photos');
         $this->assertEquals('0 20 * * *', $event->expression);
-        $this->assertEquals('America/Argentina/Buenos_Aires', $event->timezone);
-    }
-
-    public function test_support_tickets_release_expired_assignments_is_scheduled_every_minute()
-    {
-        $event = $this->findEvent('support-tickets:release-expired-assignments');
-        $this->assertEquals('* * * * *', $event->expression);
         $this->assertEquals('America/Argentina/Buenos_Aires', $event->timezone);
     }
 
@@ -175,6 +184,7 @@ class ScheduleTest extends TestCase
         $expectedCommands = [
             'rate:create',
             'trip:remainder',
+            'conversation:close-finished-group-chats',
             'rating:availables',
             'live-location:process',
             'maintenance:tick',
@@ -189,8 +199,10 @@ class ScheduleTest extends TestCase
             'support-tickets:autoclose',
             'manual-identity-validation:purge-rejected-photos',
             'manual-identity-validation:remind-upload-photos',
-            'support-tickets:release-expired-assignments',
+            'messages:purge-expired',
             'car-catalog:sync-argautos',
+            'donations:sync-subscription-amounts',
+            'donations:reconcile',
         ];
 
         foreach (array_keys($events) as $command) {

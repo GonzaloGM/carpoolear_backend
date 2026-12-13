@@ -5,6 +5,7 @@ namespace STS\Services\Admin;
 use Illuminate\Pagination\LengthAwarePaginator;
 use STS\Models\SupportTicket;
 use STS\Models\Trip;
+use STS\Services\ContributionCheck\TripMaximumSeatPrice;
 use STS\Support\TripExcessContributionSort;
 
 class TripExcessContributionListService
@@ -70,6 +71,8 @@ class TripExcessContributionListService
             'description' => $trip->description,
             'trip_date' => $trip->trip_date?->toDateTimeString(),
             'user_email' => $trip->user?->email,
+            'excess_contribution_ticket_id' => SupportTicket::excessContributionTicketIdForTrip((int) $trip->id),
+            'maximum_trip_price_cents' => $trip->maximum_trip_price_cents,
         ]);
     }
 
@@ -85,9 +88,12 @@ class TripExcessContributionListService
             'from_town' => $trip->from_town,
             'to_town' => $trip->to_town,
             'seat_price_cents' => $seatPriceCents,
+            'maximum_seat_price_cents' => TripMaximumSeatPrice::centsFor($trip),
             'potential_seat_price_cents' => $trip->description_potential_seat_price_cents,
             'average_contribution_cents' => $trip->average_contribution_cents,
             'excess_contribution_percentage' => $trip->excess_contribution_percentage,
+            'suspected_contribution' => $trip->suspected_contribution,
+            'phone_in_description' => (bool) $trip->phone_in_description,
             'has_private_note' => trim((string) ($trip->user?->private_note ?? '')) !== '',
             'user_id' => $trip->user_id,
             'user_name' => $trip->user?->name,

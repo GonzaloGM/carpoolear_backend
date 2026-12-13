@@ -72,6 +72,7 @@ class TripTransformerTest extends TestCase
             'total_seats',
             'friendship_type_id',
             'distance',
+            'selected_route_index',
             'estimated_time',
             'seat_price_cents',
             'recommended_trip_price_cents',
@@ -83,13 +84,17 @@ class TripTransformerTest extends TestCase
             'seats_available',
             'points',
             'ratings',
+            'created_at',
             'updated_at',
             'allow_kids',
             'allow_animals',
             'allow_smoking',
             'rear_max_two_passengers',
+            'autoaccept_friends_requests',
             'payment_id',
             'needs_sellado',
+            'sellado_complimentary',
+            'sellado_empty_trip_credit_redeemed',
             'existing',
             'sellado_pending',
             'sellado_pending_label',
@@ -99,15 +104,57 @@ class TripTransformerTest extends TestCase
         $this->assertSame('Rosario', $payload['from_town']);
         $this->assertSame('Cordoba', $payload['to_town']);
         $this->assertSame('2026-04-30 18:30:00', $payload['trip_date']);
+        $this->assertSame($trip->fresh()->created_at->toDateTimeString(), $payload['created_at']);
         $this->assertEquals(400, $payload['distance']);
         $this->assertSame(15000, $payload['seat_price_cents']);
         $this->assertSame(false, $payload['sellado_pending']);
         $this->assertIsBool($payload['sellado_pending']);
+        $this->assertFalse($payload['sellado_complimentary']);
+        $this->assertFalse($payload['sellado_empty_trip_credit_redeemed']);
         $this->assertSame(false, $payload['existing']);
         $this->assertNull($payload['sellado_pending_label']);
         $this->assertSame('', $payload['request']);
         $this->assertSame([], $payload['passenger']);
         $this->assertArrayNotHasKey('car', $payload);
+    }
+
+    public function test_transform_includes_selected_route_index(): void
+    {
+        $trip = $this->makeTrip(['selected_route_index' => 2]);
+
+        $payload = (new TripTransformer(null))->transform($trip->fresh());
+
+        $this->assertSame(2, $payload['selected_route_index']);
+    }
+
+    public function test_transform_defaults_selected_route_index_to_zero_when_null(): void
+    {
+        $trip = $this->makeTrip();
+        $trip->selected_route_index = null;
+
+        $payload = (new TripTransformer(null))->transform($trip);
+
+        $this->assertSame(0, $payload['selected_route_index']);
+    }
+
+    public function test_transform_marks_trip_as_sellado_complimentary_when_empty_trip_credit_was_applied(): void
+    {
+        $trip = $this->makeTrip();
+        $trip->sellado_empty_trip_credit_applied_at = Carbon::now();
+
+        $payload = (new TripTransformer(null))->transform($trip);
+
+        $this->assertTrue($payload['sellado_complimentary']);
+    }
+
+    public function test_transform_marks_empty_trip_credit_as_redeemed_when_it_was_consumed(): void
+    {
+        $trip = $this->makeTrip();
+        $trip->sellado_empty_trip_credit_redeemed_at = Carbon::now();
+
+        $payload = (new TripTransformer(null))->transform($trip);
+
+        $this->assertTrue($payload['sellado_empty_trip_credit_redeemed']);
     }
 
     public function test_transform_includes_pricing_breakdown_with_comfort_occupants(): void
@@ -120,11 +167,13 @@ class TripTransformerTest extends TestCase
 
         $geo = \Mockery::mock(\STS\Services\GeoService::class);
         $geo->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+        $geo->shouldReceive('doStopsRequireSellado')->andReturn(true);
         $this->app->instance(\STS\Services\GeoService::class, $geo);
 
         $fiveOccupantsTrip = $this->makeTrip([
             'distance' => 1000,
             'rear_max_two_passengers' => 0,
+            'needs_sellado' => true,
         ]);
         $fivePayload = (new TripTransformer(null))->transform($fiveOccupantsTrip->fresh());
 
@@ -138,11 +187,49 @@ class TripTransformerTest extends TestCase
         $fourOccupantsTrip = $this->makeTrip([
             'distance' => 1000,
             'rear_max_two_passengers' => 1,
+            'needs_sellado' => true,
         ]);
         $fourPayload = (new TripTransformer(null))->transform($fourOccupantsTrip->fresh());
 
         $this->assertSame(4, $fourPayload['pricing_breakdown']['occupants']);
         $this->assertSame(2763, $fourPayload['pricing_breakdown']['per_person_cents']);
+    }
+
+    public function test_transform_pricing_breakdown_matches_route_sellado_and_whether_the_trip_was_charged(): void
+    {
+        config()->set('carpoolear.module_max_price_fuel_price', 1000);
+        config()->set('carpoolear.module_max_price_kilometer_by_liter', 10);
+        config()->set('carpoolear.module_max_price_price_variance_tolls', 10);
+        config()->set('carpoolear.module_trip_creation_payment_enabled', true);
+        config()->set('carpoolear.module_trip_creation_payment_amount_cents', 50);
+
+        $geo = \Mockery::mock(\STS\Services\GeoService::class);
+        $geo->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+        $geo->shouldReceive('doStopsRequireSellado')->andReturn(true);
+        $this->app->instance(\STS\Services\GeoService::class, $geo);
+
+        $charged = (new TripTransformer(null))->transform(
+            $this->makeTrip(['distance' => 1000, 'needs_sellado' => true])->fresh()
+        );
+        $this->assertTrue($charged['pricing_breakdown']['includes_sellado']);
+        $this->assertSame(50, $charged['pricing_breakdown']['sellado_cents']);
+
+        $bonificado = (new TripTransformer(null))->transform(
+            $this->makeTrip(['distance' => 1000, 'needs_sellado' => false])->fresh()
+        );
+        $this->assertTrue($bonificado['pricing_breakdown']['includes_sellado']);
+        $this->assertSame(0, $bonificado['pricing_breakdown']['sellado_cents']);
+
+        $geoNoRoute = \Mockery::mock(\STS\Services\GeoService::class);
+        $geoNoRoute->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+        $geoNoRoute->shouldReceive('doStopsRequireSellado')->andReturn(false);
+        $this->app->instance(\STS\Services\GeoService::class, $geoNoRoute);
+
+        $unrelatedRoute = (new TripTransformer(null))->transform(
+            $this->makeTrip(['distance' => 1000, 'needs_sellado' => false])->fresh()
+        );
+        $this->assertFalse($unrelatedRoute['pricing_breakdown']['includes_sellado']);
+        $this->assertSame(0, $unrelatedRoute['pricing_breakdown']['sellado_cents']);
     }
 
     public function test_transform_pricing_breakdown_uses_costa_atlantica_tolls_when_in_zone(): void
@@ -155,6 +242,7 @@ class TripTransformerTest extends TestCase
 
         $geo = \Mockery::mock(\STS\Services\GeoService::class);
         $geo->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->once()->andReturn(true);
+        $geo->shouldReceive('doStopsRequireSellado')->andReturn(false);
         $this->app->instance(\STS\Services\GeoService::class, $geo);
 
         $trip = $this->makeTrip(['distance' => 100000]);
@@ -219,6 +307,18 @@ class TripTransformerTest extends TestCase
         $this->assertSame(1, $payload['rear_max_two_passengers']);
     }
 
+    public function test_transform_includes_autoaccept_friends_requests(): void
+    {
+        $enabled = $this->makeTrip(['autoaccept_friends_requests' => true]);
+        $disabled = $this->makeTrip(['autoaccept_friends_requests' => false]);
+
+        $enabledPayload = (new TripTransformer(null))->transform($enabled->fresh());
+        $disabledPayload = (new TripTransformer(null))->transform($disabled->fresh());
+
+        $this->assertSame(1, $enabledPayload['autoaccept_friends_requests']);
+        $this->assertSame(0, $disabledPayload['autoaccept_friends_requests']);
+    }
+
     public function test_transform_includes_punto_partida_and_punto_llegada(): void
     {
         $trip = $this->makeTrip([
@@ -243,7 +343,7 @@ class TripTransformerTest extends TestCase
 
         $this->assertSame(true, $payload['sellado_pending']);
         $this->assertIsBool($payload['sellado_pending']);
-        $this->assertSame('Falta pagar Sellado', $payload['sellado_pending_label']);
+        $this->assertSame('Falta pagar 1L para Carpoolear', $payload['sellado_pending_label']);
     }
 
     public function test_transform_requires_needs_sellado_and_non_ready_state_for_pending_flag(): void

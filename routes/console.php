@@ -16,6 +16,8 @@ Schedule::command('trips:credit-finished')->everyFiveMinutes()->timezone('Americ
 
 Schedule::command('trip:remainder')->hourly();
 
+Schedule::command('conversation:close-finished-group-chats')->hourly();
+
 Schedule::command('rating:availables')->everyMinute()->withoutOverlapping(5);
 
 Schedule::command('live-location:process')->everyMinute();
@@ -44,7 +46,7 @@ Schedule::command('users:calculate-active-per-month')->monthlyOn(1, '03:00')->ti
 // Clean up expired password reset tokens daily at 4 AM
 Schedule::command('auth:cleanup-reset-tokens')->dailyAt('04:00')->timezone('America/Argentina/Buenos_Aires');
 
-// Auto-close resolved support tickets after configured inactivity days
+// Auto-close resolved support tickets and tickets waiting on the user (inactivity) after configured inactivity days
 Schedule::command('support-tickets:autoclose')->dailyAt('04:30')->timezone('America/Argentina/Buenos_Aires');
 
 // Purge photos from rejected manual identity validations after retention period
@@ -52,17 +54,26 @@ Schedule::command('manual-identity-validation:purge-rejected-photos')
     ->dailyAt('05:00')
     ->timezone('America/Argentina/Buenos_Aires');
 
+Schedule::command('messages:purge-expired --limit=5000')
+    ->dailyAt('05:30')
+    ->timezone('America/Argentina/Buenos_Aires')
+    ->withoutOverlapping(1440);
+
 // Remind users who paid for manual validation but have not uploaded photos
 Schedule::command('manual-identity-validation:remind-upload-photos')
     ->dailyAt('20:00')
     ->timezone('America/Argentina/Buenos_Aires');
 
-Schedule::command('support-tickets:release-expired-assignments')
-    ->everyMinute()
-    ->timezone('America/Argentina/Buenos_Aires');
-
 Schedule::command('car-catalog:sync-argautos --mode=incremental')
     ->weeklyOn(1, '03:00')
+    ->timezone('America/Argentina/Buenos_Aires');
+
+Schedule::command('donations:sync-subscription-amounts')
+    ->everyTenMinutes()
+    ->timezone('America/Argentina/Buenos_Aires');
+
+Schedule::command('donations:reconcile')
+    ->dailyAt('06:00')
     ->timezone('America/Argentina/Buenos_Aires');
 
 Schedule::command('pulse:check --once')->everyMinute();

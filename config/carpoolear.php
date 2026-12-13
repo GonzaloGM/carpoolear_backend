@@ -31,8 +31,14 @@ return [
     'module_trip_creation_payment_enabled' => env('MODULE_TRIP_CREATION_PAYMENT_ENABLED', false),
     'module_trip_creation_payment_amount_cents' => (int) env('MODULE_TRIP_CREATION_PAYMENT_AMOUNT_CENTS', 1500),
     'module_trip_creation_payment_trips_threshold' => (int) env('MODULE_TRIP_CREATION_PAYMENT_TRIPS_THRESHOLD', 2),
+    'module_trip_creation_payment_qr_enabled' => filter_var(env('MODULE_TRIP_CREATION_PAYMENT_QR_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
     // Frontend app base URL (e.g. for payment redirects, OAuth callbacks). Defaults to APP_URL.
     'frontend_url' => env('FRONTEND_URL', env('APP_URL', 'http://localhost:8080')),
+    // Mailer used for the Club Carpoolear welcome email (e.g. "resend").
+    // Falls back to the default mailer when empty or when Resend has no API key configured.
+    'club_welcome_mailer' => env('CLUB_WELCOME_MAILER', 'resend'),
+    'platform_donations_api_enabled' => filter_var(env('PLATFORM_DONATIONS_API_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+    'platform_donations_qr_enabled' => filter_var(env('PLATFORM_DONATIONS_QR_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
 
     // Minimum app version enforcement for Capacitor (null = no enforcement)
     'min_version_android' => env('MIN_VERSION_ANDROID') ? (int) env('MIN_VERSION_ANDROID') : null,
@@ -52,6 +58,8 @@ return [
     'manual_identity_validation_max_submissions' => (int) env('MANUAL_IDENTITY_VALIDATION_MAX_SUBMISSIONS', 3),
     // Days to keep photos after admin rejects a manual validation before auto-purging.
     'manual_identity_validation_rejected_photo_retention_days' => (int) env('MANUAL_IDENTITY_VALIDATION_REJECTED_PHOTO_RETENTION_DAYS', 7),
+    // Number of years to retain conversation messages.
+    'messages_retention_years' => (int) env('MESSAGES_RETENTION_YEARS', 1),
 
     // Master switch: when false, hide identity validation UI and do not enforce (except admin flows).
     'identity_validation_enabled' => filter_var(env('IDENTITY_VALIDATION_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
@@ -120,6 +128,7 @@ return [
 
     // Support tickets
     'support_ticket_autoclose_days' => (int) env('SUPPORT_TICKET_AUTOCLOSE_DAYS', 10),
+    'support_ticket_user_inactivity_days' => (int) env('SUPPORT_TICKET_USER_INACTIVITY_DAYS', 30),
     'support_ticket_assignment_timeout_minutes' => (int) env('SUPPORT_TICKET_ASSIGNMENT_TIMEOUT_MINUTES', 10),
     'support_ticket_rate_limit_create_per_hour' => (int) env('SUPPORT_TICKET_RATE_LIMIT_CREATE_PER_HOUR', 5),
     'support_ticket_rate_limit_reply_per_hour' => (int) env('SUPPORT_TICKET_RATE_LIMIT_REPLY_PER_HOUR', 20),
@@ -127,6 +136,7 @@ return [
     'support_ticket_auto_reply_user_id' => env('SUPPORT_TICKET_AUTO_REPLY_USER_ID')
         ? (int) env('SUPPORT_TICKET_AUTO_REPLY_USER_ID')
         : null,
+    'support_ticket_max_attachments' => (int) env('SUPPORT_TICKET_MAX_ATTACHMENTS', 6),
 
     // OSRM (trip-info + public map proxy). Primary = demo or self-hosted base URL without trailing slash.
     'osrm_router_base_url' => rtrim(env('OSRM_ROUTER_BASE_URL', 'https://router.project-osrm.org'), '/'),
@@ -175,6 +185,7 @@ return [
             'account_number', 'account_type', 'account_bank',
             'facebook_profile_url',
             'locale',
+            'show_club_carpoolear_membership',
         ],
 
         // Additional properties editable only by admin (email only at registration for users)

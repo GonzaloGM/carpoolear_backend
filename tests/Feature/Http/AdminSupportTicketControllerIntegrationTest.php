@@ -7,6 +7,7 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Mockery;
 use STS\Http\Middleware\UserAdmin;
+use STS\Models\DonationSubscription;
 use STS\Models\SupportTicket;
 use STS\Models\SupportTicketAttachment;
 use STS\Models\SupportTicketReply;
@@ -210,6 +211,61 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->assertTrue($rows->every(fn (array $row): bool => (int) ($row['user_id'] ?? 0) === $target->id));
     }
 
+    public function test_index_filters_by_assigned_to_me_when_query_param_is_set(): void
+    {
+        $admin = $this->adminUser();
+        $otherAdmin = $this->adminUser();
+        $owner = User::factory()->create();
+        $mine = $this->makeTicket($owner, [
+            'status' => 'Open',
+            'subject' => 'assigned-to-me',
+            'assigned_to_user_id' => $admin->id,
+            'assigned_at' => now(),
+        ]);
+        $this->makeTicket($owner, [
+            'status' => 'Open',
+            'subject' => 'assigned-to-other-admin',
+            'assigned_to_user_id' => $otherAdmin->id,
+            'assigned_at' => now(),
+        ]);
+        $this->makeTicket($owner, [
+            'status' => 'Open',
+            'subject' => 'unassigned',
+        ]);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $rows = collect($this->getJson('api/admin/support/tickets?assigned_to_me=1')->assertOk()->json('data'));
+        $ids = $rows->pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $this->assertContains($mine->id, $ids);
+        $this->assertTrue($rows->every(fn (array $row): bool => (int) ($row['assigned_to_user_id'] ?? 0) === $admin->id));
+    }
+
+    public function test_index_assigned_to_me_includes_assignment_beyond_timeout_window(): void
+    {
+        \Carbon\Carbon::setTestNow('2026-07-19 12:00:00');
+        config()->set('carpoolear.support_ticket_assignment_timeout_minutes', 10);
+
+        $admin = $this->adminUser();
+        $owner = User::factory()->create();
+        $assigned = $this->makeTicket($owner, [
+            'status' => 'Open',
+            'subject' => 'old-assignment',
+            'assigned_to_user_id' => $admin->id,
+            'assigned_at' => now()->subMinutes(11),
+        ]);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $rows = collect($this->getJson('api/admin/support/tickets?assigned_to_me=1')->assertOk()->json('data'));
+        $ids = $rows->pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $this->assertContains($assigned->id, $ids);
+    }
+
     public function test_index_paginates_with_default_hundred_per_page(): void
     {
         $admin = $this->adminUser();
@@ -292,6 +348,142 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->assertIsArray($row['user']);
         $this->assertSame($owner->id, (int) $row['user']['id']);
         $this->assertSame('Ticket Owner Person', $row['user']['name']);
+    }
+
+    public function test_index_includes_club_carpoolear_active_for_current_members(): void
+    {
+        $admin = $this->adminUser();
+        $hiddenMember = User::factory()->create([
+            'monthly_donate' => true,
+            'show_club_carpoolear_membership' => false,
+        ]);
+        $subscriber = User::factory()->create(['monthly_donate' => false]);
+        DonationSubscription::create([
+            'user_id' => $subscriber->id,
+            'status' => 'authorized',
+            'transaction_amount_cents' => 500000,
+        ]);
+        $outsider = User::factory()->create(['monthly_donate' => false]);
+
+        $hiddenTicket = $this->makeTicket($hiddenMember, ['subject' => 'hidden-club']);
+        $subscriberTicket = $this->makeTicket($subscriber, ['subject' => 'subscriber-club']);
+        $outsiderTicket = $this->makeTicket($outsider, ['subject' => 'non-club']);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $rows = collect($this->getJson('api/admin/support/tickets')->assertOk()->json('data'));
+        $hiddenRow = $rows->firstWhere('id', $hiddenTicket->id);
+        $subscriberRow = $rows->firstWhere('id', $subscriberTicket->id);
+        $outsiderRow = $rows->firstWhere('id', $outsiderTicket->id);
+
+        $this->assertIsArray($hiddenRow);
+        $this->assertArrayHasKey('club_carpoolear_active', $hiddenRow);
+        $this->assertSame(1, $hiddenRow['club_carpoolear_active']);
+        $this->assertSame(1, $subscriberRow['club_carpoolear_active']);
+        $this->assertSame(0, $outsiderRow['club_carpoolear_active']);
+    }
+
+    public function test_index_lists_older_open_club_ticket_before_newer_open_non_club_ticket(): void
+    {
+        $admin = $this->adminUser();
+        $clubOwner = User::factory()->create(['monthly_donate' => true]);
+        $nonClubOwner = User::factory()->create(['monthly_donate' => false]);
+
+        $clubTicket = $this->makeTicket($clubOwner, ['status' => 'Open', 'subject' => 'older-open-club']);
+        $nonClubTicket = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'subject' => 'newer-open-non-club']);
+        $this->assertGreaterThan($clubTicket->id, $nonClubTicket->id);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $ids = collect($this->getJson('api/admin/support/tickets')->assertOk()->json('data'))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values();
+        $clubIdx = $ids->search($clubTicket->id);
+        $nonClubIdx = $ids->search($nonClubTicket->id);
+
+        $this->assertNotFalse($clubIdx);
+        $this->assertNotFalse($nonClubIdx);
+        $this->assertLessThan($nonClubIdx, $clubIdx, 'Open Club ticket must list before newer open non-club');
+    }
+
+    public function test_index_does_not_boost_older_closed_club_ticket_over_newer_open_non_club_ticket(): void
+    {
+        $admin = $this->adminUser();
+        $clubOwner = User::factory()->create(['monthly_donate' => true]);
+        $nonClubOwner = User::factory()->create(['monthly_donate' => false]);
+
+        $closedClubTicket = $this->makeTicket($clubOwner, ['status' => 'Cerrado', 'subject' => 'older-closed-club']);
+        $openNonClubTicket = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'subject' => 'newer-open-non-club']);
+        $this->assertGreaterThan($closedClubTicket->id, $openNonClubTicket->id);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $ids = collect($this->getJson('api/admin/support/tickets')->assertOk()->json('data'))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values();
+        $closedClubIdx = $ids->search($closedClubTicket->id);
+        $openNonClubIdx = $ids->search($openNonClubTicket->id);
+
+        $this->assertNotFalse($closedClubIdx);
+        $this->assertNotFalse($openNonClubIdx);
+        $this->assertLessThan(
+            $closedClubIdx,
+            $openNonClubIdx,
+            'Closed Club must not get Club-first boost over newer open non-club'
+        );
+    }
+
+    public function test_index_keeps_open_club_first_when_sorting_by_priority_desc(): void
+    {
+        $admin = $this->adminUser();
+        $clubOwner = User::factory()->create(['monthly_donate' => true]);
+        $nonClubOwner = User::factory()->create(['monthly_donate' => false]);
+
+        $clubLow = $this->makeTicket($clubOwner, ['status' => 'Open', 'priority' => 'low', 'subject' => 'club-low']);
+        $clubHigh = $this->makeTicket($clubOwner, ['status' => 'Open', 'priority' => 'high', 'subject' => 'club-high']);
+        $nonClubHigh = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'priority' => 'high', 'subject' => 'non-club-high']);
+        $nonClubLow = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'priority' => 'low', 'subject' => 'non-club-low']);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $ids = collect($this->getJson('api/admin/support/tickets?sort=priority&direction=desc')->assertOk()->json('data'))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+
+        $this->assertSame(
+            [$clubHigh->id, $clubLow->id, $nonClubHigh->id, $nonClubLow->id],
+            $ids
+        );
+    }
+
+    public function test_index_ignores_invalid_sort_and_still_applies_club_first(): void
+    {
+        $admin = $this->adminUser();
+        $clubOwner = User::factory()->create(['monthly_donate' => true]);
+        $nonClubOwner = User::factory()->create(['monthly_donate' => false]);
+
+        $clubTicket = $this->makeTicket($clubOwner, ['status' => 'Open', 'subject' => 'open-club']);
+        $olderNonClub = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'subject' => 'older-non-club']);
+        $newerNonClub = $this->makeTicket($nonClubOwner, ['status' => 'Open', 'subject' => 'newer-non-club']);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $ids = collect($this->getJson('api/admin/support/tickets?sort=not_a_column')->assertOk()->json('data'))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+
+        $this->assertSame([$clubTicket->id, $newerNonClub->id, $olderNonClub->id], $ids);
     }
 
     public function test_show_includes_user_ticket_attachments_and_reply_attachments(): void
@@ -1189,7 +1381,7 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->assertSame($admin->id, (int) $fresh->closed_by);
     }
 
-    public function test_reply_rejects_more_than_three_attachments(): void
+    public function test_reply_accepts_up_to_six_attachments(): void
     {
         Storage::fake('local');
 
@@ -1200,16 +1392,41 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->actingAs($admin, 'api');
         $this->withoutMiddleware(UserAdmin::class);
 
-        $files = [
-            UploadedFile::fake()->image('a.png', 10, 10),
-            UploadedFile::fake()->image('b.png', 10, 10),
-            UploadedFile::fake()->image('c.png', 10, 10),
-            UploadedFile::fake()->image('d.png', 10, 10),
-        ];
+        $files = [];
+        for ($i = 0; $i < 6; $i++) {
+            $files[] = UploadedFile::fake()->image("img{$i}.png", 10, 10);
+        }
 
         $this->withHeaders(['Accept' => 'application/json'])
             ->post('api/admin/support/tickets/'.$ticket->id.'/replies', [
-                'message_markdown' => 'Four files.',
+                'message_markdown' => 'Six files.',
+                'attachments' => $files,
+            ])
+            ->assertOk();
+
+        $replyIds = SupportTicketReply::query()->where('ticket_id', $ticket->id)->pluck('id');
+        $this->assertSame(6, \STS\Models\SupportTicketAttachment::query()->whereIn('reply_id', $replyIds)->count());
+    }
+
+    public function test_reply_rejects_more_than_max_attachments(): void
+    {
+        Storage::fake('local');
+
+        $admin = $this->adminUser();
+        $owner = User::factory()->create();
+        $ticket = $this->makeTicket($owner);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $files = [];
+        for ($i = 0; $i < 7; $i++) {
+            $files[] = UploadedFile::fake()->image("img{$i}.png", 10, 10);
+        }
+
+        $this->withHeaders(['Accept' => 'application/json'])
+            ->post('api/admin/support/tickets/'.$ticket->id.'/replies', [
+                'message_markdown' => 'Seven files.',
                 'attachments' => $files,
             ])
             ->assertUnprocessable();
@@ -1294,7 +1511,7 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->assertSame($admin->name, $data['assigned_to']['name']);
     }
 
-    public function test_assign_me_returns_conflict_when_ticket_assigned_to_another_admin(): void
+    public function test_assign_me_reassigns_when_ticket_assigned_to_another_admin(): void
     {
         $adminA = $this->adminUser();
         $adminB = $this->adminUser();
@@ -1309,8 +1526,13 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->actingAs($adminB, 'api');
         $this->withoutMiddleware(UserAdmin::class);
 
-        $this->postJson('api/admin/support/tickets/'.$ticket->id.'/assign-me')
-            ->assertStatus(409);
+        $response = $this->postJson('api/admin/support/tickets/'.$ticket->id.'/assign-me')
+            ->assertOk();
+        $data = $response->json('data');
+
+        $this->assertSame($adminB->id, (int) $data['assigned_to_user_id']);
+        $this->assertSame($adminB->id, (int) $data['assigned_to']['id']);
+        $this->assertSame($adminB->name, $data['assigned_to']['name']);
     }
 
     public function test_assign_me_returns_unprocessable_when_ticket_not_assignable(): void
@@ -1371,16 +1593,16 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
             ->assertStatus(403);
     }
 
-    public function test_index_releases_expired_assignment_before_returning_rows(): void
+    public function test_index_keeps_assignment_beyond_timeout_window(): void
     {
         \Carbon\Carbon::setTestNow('2026-07-19 12:00:00');
         config()->set('carpoolear.support_ticket_assignment_timeout_minutes', 10);
 
         $admin = $this->adminUser();
         $owner = User::factory()->create();
-        $expired = $this->makeTicket($owner, [
+        $assigned = $this->makeTicket($owner, [
             'status' => 'Open',
-            'subject' => 'expired-assignment',
+            'subject' => 'old-assignment',
             'assigned_to_user_id' => $admin->id,
             'assigned_at' => now()->subMinutes(11),
         ]);
@@ -1389,11 +1611,11 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->withoutMiddleware(UserAdmin::class);
 
         $rows = collect($this->getJson('api/admin/support/tickets')->assertOk()->json('data'));
-        $row = $rows->firstWhere('id', $expired->id);
+        $row = $rows->firstWhere('id', $assigned->id);
 
         $this->assertNotNull($row);
-        $this->assertNull($row['assigned_to_user_id']);
-        $this->assertNull($row['assigned_to']);
+        $this->assertSame($admin->id, (int) $row['assigned_to_user_id']);
+        $this->assertSame($admin->name, $row['assigned_to']['name']);
     }
 
     public function test_index_includes_assigned_admin_for_claimed_ticket(): void
@@ -1417,13 +1639,40 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
         $this->assertSame($admin->name, $row['assigned_to']['name']);
     }
 
-    public function test_admin_reply_clears_ticket_assignment(): void
+    public function test_admin_reply_keeps_ticket_assignment(): void
     {
+        $admin = $this->adminUser();
+        $owner = User::factory()->create();
+        $assignedAt = now();
+        $ticket = $this->makeTicket($owner, [
+            'status' => 'Open',
+            'subject' => 'reply-keeps-assignment',
+            'assigned_to_user_id' => $admin->id,
+            'assigned_at' => $assignedAt,
+        ]);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $this->postJson('api/admin/support/tickets/'.$ticket->id.'/replies', [
+            'message_markdown' => 'Handled now.',
+        ])->assertOk();
+
+        $fresh = $ticket->fresh();
+        $this->assertSame($admin->id, (int) $fresh->assigned_to_user_id);
+        $this->assertNotNull($fresh->assigned_at);
+    }
+
+    public function test_admin_reply_keeps_assignment_after_timeout_window(): void
+    {
+        \Carbon\Carbon::setTestNow('2026-07-19 12:00:00');
+        config()->set('carpoolear.support_ticket_assignment_timeout_minutes', 10);
+
         $admin = $this->adminUser();
         $owner = User::factory()->create();
         $ticket = $this->makeTicket($owner, [
             'status' => 'Open',
-            'subject' => 'reply-clears-assignment',
+            'subject' => 'reply-keeps-assignment-over-time',
             'assigned_to_user_id' => $admin->id,
             'assigned_at' => now(),
         ]);
@@ -1435,9 +1684,36 @@ class AdminSupportTicketControllerIntegrationTest extends TestCase
             'message_markdown' => 'Handled now.',
         ])->assertOk();
 
+        \Carbon\Carbon::setTestNow('2026-07-19 12:15:00');
+
         $fresh = $ticket->fresh();
-        $this->assertNull($fresh->assigned_to_user_id);
-        $this->assertNull($fresh->assigned_at);
+        $this->assertSame($admin->id, (int) $fresh->assigned_to_user_id);
+        $this->assertNotNull($fresh->assigned_at);
+        $this->assertSame('Esperando respuesta', $fresh->status);
+    }
+
+    public function test_assign_me_reassigns_esperando_respuesta_ticket_assigned_to_another_admin(): void
+    {
+        $adminA = $this->adminUser();
+        $adminB = $this->adminUser();
+        $owner = User::factory()->create();
+        $ticket = $this->makeTicket($owner, [
+            'status' => 'Esperando respuesta',
+            'subject' => 'waiting-takeover',
+            'unread_for_admin' => 0,
+            'assigned_to_user_id' => $adminA->id,
+            'assigned_at' => now(),
+        ]);
+
+        $this->actingAs($adminB, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $response = $this->postJson('api/admin/support/tickets/'.$ticket->id.'/assign-me')
+            ->assertOk();
+        $data = $response->json('data');
+
+        $this->assertSame($adminB->id, (int) $data['assigned_to_user_id']);
+        $this->assertSame($adminB->id, (int) $data['assigned_to']['id']);
     }
 
     public function test_admin_reply_returns_forbidden_when_ticket_assigned_to_another_admin(): void

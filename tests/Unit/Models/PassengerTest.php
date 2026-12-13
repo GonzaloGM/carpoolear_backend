@@ -61,6 +61,7 @@ class PassengerTest extends TestCase
             'passenger_type',
             'request_state',
             'canceled_state',
+            'message_id',
         ];
 
         $this->assertSame($expected, (new Passenger)->getFillable());
@@ -233,6 +234,30 @@ class PassengerTest extends TestCase
 
         $pending = Passenger::factory()->make(['request_state' => Passenger::STATE_PENDING]);
         $this->assertFalse($pending->isEligibleForRating());
+
+        $canceledByPassenger = Passenger::factory()->make([
+            'request_state' => Passenger::STATE_CANCELED,
+            'canceled_state' => Passenger::CANCELED_PASSENGER,
+        ]);
+        $this->assertTrue($canceledByPassenger->isEligibleForRating());
+
+        $canceledBySystem = Passenger::factory()->make([
+            'request_state' => Passenger::STATE_CANCELED,
+            'canceled_state' => Passenger::CANCELED_SYSTEM,
+        ]);
+        $this->assertFalse($canceledBySystem->isEligibleForRating());
+
+        $canceledWhilePaying = Passenger::factory()->make([
+            'request_state' => Passenger::STATE_CANCELED,
+            'canceled_state' => Passenger::CANCELED_PASSENGER_WHILE_PAYING,
+        ]);
+        $this->assertTrue($canceledWhilePaying->isEligibleForRating());
+
+        $rejected = Passenger::factory()->make(['request_state' => Passenger::STATE_REJECTED]);
+        $this->assertFalse($rejected->isEligibleForRating());
+
+        $waitingPayment = Passenger::factory()->make(['request_state' => Passenger::STATE_WAITING_PAYMENT]);
+        $this->assertFalse($waitingPayment->isEligibleForRating());
     }
 
     public function test_table_name_is_trip_passengers(): void
@@ -248,6 +273,7 @@ class PassengerTest extends TestCase
 
         $this->assertSame([
             'trip_id' => 'integer',
+            'message_id' => 'integer',
             'payment_info' => 'array',
         ], $casts);
     }

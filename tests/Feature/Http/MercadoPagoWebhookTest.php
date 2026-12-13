@@ -2,12 +2,19 @@
 
 namespace Tests\Feature\Http;
 
+use Database\Seeders\DonationTierSeeder;
+use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use MercadoPago\MercadoPagoConfig;
 use MercadoPago\Net\MPDefaultHttpClient;
 use MercadoPago\Net\MPHttpClient;
 use MercadoPago\Net\MPRequest;
 use MercadoPago\Net\MPResponse;
+use STS\Models\DonationPayment;
+use STS\Models\DonationSubscription;
+use STS\Models\DonationTier;
 use STS\Models\ManualIdentityValidation;
 use STS\Models\PaymentAttempt;
 use STS\Models\Trip;
@@ -69,9 +76,13 @@ class MercadoPagoWebhookTest extends TestCase
     /**
      * @return array<string, mixed>
      */
-    private function mercadoPagoPaymentPayload(string $externalReference, int $id): array
+    /**
+     * @param  array<string, mixed>  $overrides
+     * @return array<string, mixed>
+     */
+    private function mercadoPagoPaymentPayload(string $externalReference, int $id, array $overrides = []): array
     {
-        return [
+        return array_merge([
             'id' => $id,
             'status' => 'approved',
             'status_detail' => 'accredited',
@@ -84,7 +95,7 @@ class MercadoPagoWebhookTest extends TestCase
             'date_created' => '2026-01-01T00:00:00.000-00:00',
             'date_approved' => '2026-01-01T00:00:01.000-00:00',
             'date_last_updated' => '2026-01-01T00:00:02.000-00:00',
-        ];
+        ], $overrides);
     }
 
     /**
@@ -100,6 +111,39 @@ class MercadoPagoWebhookTest extends TestCase
             'x-request-id' => $requestId,
             'x-signature' => "ts={$ts},v1={$v1}",
         ];
+    }
+
+    /**
+     * PHP's parse_str rewrites `data.id` to `data_id`. Production still signs the dotted query
+     * key, so keep it as a literal ParameterBag entry the way some SAPIs expose it.
+     *
+     * @param  array<string, string>  $query
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, string>  $headers
+     */
+    private function postMercadoPagoWebhookPreservingDottedDataIdQuery(
+        string $dataId,
+        array $query,
+        array $payload,
+        array $headers
+    ): \Symfony\Component\HttpFoundation\Response {
+        $request = Request::create(
+            '/webhooks/mercadopago',
+            'POST',
+            $payload,
+            [],
+            [],
+            [
+                'HTTP_ACCEPT' => 'application/json',
+                'HTTP_X_REQUEST_ID' => $headers['x-request-id'],
+                'HTTP_X_SIGNATURE' => $headers['x-signature'],
+            ]
+        );
+        $request->headers->set('x-request-id', $headers['x-request-id']);
+        $request->headers->set('x-signature', $headers['x-signature']);
+        $request->query->replace(array_merge($query, ['data.id' => $dataId]));
+
+        return $this->app->make(Kernel::class)->handle($request);
     }
 
     /**
@@ -125,6 +169,32 @@ class MercadoPagoWebhookTest extends TestCase
         ])
             ->assertOk()
             ->assertExactJson(['status' => 'success']);
+    }
+
+    public function test_incoming_mercadopago_webhook_is_logged_at_info_without_secrets(): void
+    {
+        Log::spy();
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query([
+            'data.id' => 'pay-log-1',
+            'type' => 'payment',
+        ]), [
+            'action' => 'merchant_order',
+            'type' => 'payment',
+        ])
+            ->assertOk();
+
+        Log::shouldHaveReceived('info')->withArgs(function (string $message, array $context): bool {
+            $hasSecret = collect($context)->contains(function ($value) {
+                return is_string($value) && str_contains(strtolower($value), 'secret');
+            });
+
+            return str_contains($message, 'MercadoPago webhook received')
+                && ($context['type'] ?? null) === 'payment'
+                && ($context['action'] ?? null) === 'merchant_order'
+                && ($context['data.id'] ?? null) === 'pay-log-1'
+                && ! $hasSecret;
+        });
     }
 
     public function test_payment_created_without_verification_headers_is_rejected(): void
@@ -166,6 +236,43 @@ class MercadoPagoWebhookTest extends TestCase
         ], $headers)
             ->assertStatus(400)
             ->assertJson(['error' => 'Invalid request']);
+    }
+
+    public function test_payment_created_accepts_production_data_id_query_param_with_valid_hmac(): void
+    {
+        config(['services.mercadopago.webhook_secret' => 'wh-secret-test']);
+
+        $user = User::factory()->create();
+        $row = ManualIdentityValidation::create([
+            'user_id' => $user->id,
+            'paid' => false,
+            'review_status' => ManualIdentityValidation::REVIEW_STATUS_PENDING,
+        ]);
+
+        $paymentId = 77110066;
+        $headers = $this->paymentCreatedSignatureHeaders((string) $paymentId, 'req-manual-data-id', 'wh-secret-test');
+
+        $this->stubMercadoPagoPayments([
+            $paymentId => $this->mercadoPagoPaymentPayload('manual_validation:'.$row->id, $paymentId),
+        ]);
+
+        $response = $this->postMercadoPagoWebhookPreservingDottedDataIdQuery(
+            (string) $paymentId,
+            ['type' => 'payment'],
+            [
+                'action' => 'payment.created',
+                'type' => 'payment',
+                'data' => ['id' => (string) $paymentId],
+            ],
+            $headers
+        );
+
+        $this->assertSame(200, $response->getStatusCode(), $response->getContent());
+        $this->assertSame(['status' => 'success'], json_decode($response->getContent(), true));
+
+        $row->refresh();
+        $this->assertTrue($row->paid);
+        $this->assertSame((string) $paymentId, $row->payment_id);
     }
 
     public function test_payment_created_when_provider_returns_no_payment_returns_server_error(): void
@@ -418,13 +525,171 @@ class MercadoPagoWebhookTest extends TestCase
         $this->postJson('/webhooks/mercadopago?'.http_build_query(['data.id' => $orderId]), [
             'action' => 'order.processed',
             'data' => [
-                'external_reference' => 'trip_sellado_non_manual',
+                'external_reference' => 'unrelated_order_ref',
                 'status' => 'processed',
                 'status_detail' => 'accredited',
             ],
         ], $headers)
             ->assertOk()
             ->assertExactJson(['status' => 'success']);
+    }
+
+    public function test_order_processed_for_donation_once_qr_prefix_marks_paid_when_accredited(): void
+    {
+        $this->seed(DonationTierSeeder::class);
+        config(['services.mercadopago.webhook_secret_qr_payment' => 'wh-secret-qr-test']);
+
+        $tier = DonationTier::where('slug', 'cafe')->firstOrFail();
+        $user = User::factory()->create();
+        $payment = DonationPayment::create([
+            'user_id' => $user->id,
+            'donation_tier_id' => $tier->id,
+            'amount_cents' => 500000,
+            'status' => 'pending',
+        ]);
+        $payment->external_reference = 'donation_once_'.$payment->id;
+        $payment->save();
+
+        $orderId = 'ORD-DONATE-QR-1';
+        $headers = $this->orderProcessedSignatureHeaders($orderId, 'req-order-donate-qr', 'wh-secret-qr-test');
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query(['data.id' => $orderId]), [
+            'action' => 'order.processed',
+            'data' => [
+                'external_reference' => 'donation_once_'.$payment->id,
+                'status' => 'processed',
+                'status_detail' => 'accredited',
+                'transactions' => [
+                    'payments' => [
+                        ['id' => 'P-DONATE-QR-1'],
+                    ],
+                ],
+            ],
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $payment->refresh();
+        $this->assertSame('approved', $payment->status);
+        $this->assertSame('P-DONATE-QR-1', $payment->mp_payment_id);
+        $this->assertNotNull($payment->paid_at);
+    }
+
+    public function test_order_processed_before_accredited_does_not_mark_donation_once_paid(): void
+    {
+        $this->seed(DonationTierSeeder::class);
+        config(['services.mercadopago.webhook_secret_qr_payment' => 'wh-secret-qr-test']);
+
+        $tier = DonationTier::where('slug', 'cafe')->firstOrFail();
+        $payment = DonationPayment::create([
+            'donation_tier_id' => $tier->id,
+            'amount_cents' => 500000,
+            'status' => 'pending',
+        ]);
+
+        $orderId = 'ord-donate-pending';
+        $headers = $this->orderProcessedSignatureHeaders($orderId, 'req-order-donate-pending', 'wh-secret-qr-test');
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query(['data.id' => $orderId]), [
+            'action' => 'order.processed',
+            'data' => [
+                'external_reference' => 'donation_once_'.$payment->id,
+                'status' => 'processed',
+                'status_detail' => 'pending_contingency',
+            ],
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $this->assertSame('pending', $payment->fresh()->status);
+    }
+
+    public function test_payment_created_for_donation_once_qr_prefix_marks_paid_when_approved(): void
+    {
+        $this->seed(DonationTierSeeder::class);
+        config(['services.mercadopago.webhook_secret' => 'wh-secret-test']);
+
+        $tier = DonationTier::where('slug', 'cafe')->firstOrFail();
+        $user = User::factory()->create();
+        $payment = DonationPayment::create([
+            'user_id' => $user->id,
+            'donation_tier_id' => $tier->id,
+            'amount_cents' => 500000,
+            'status' => 'pending',
+        ]);
+
+        $mpPaymentId = 555666777;
+        $externalReference = 'donation_once_'.$payment->id;
+        $this->stubMercadoPagoPayments([
+            $mpPaymentId => $this->mercadoPagoPaymentPayload($externalReference, $mpPaymentId, [
+                'transaction_amount' => 5000.0,
+                'date_approved' => '2026-10-08T12:00:00.000-00:00',
+            ]),
+        ]);
+
+        $headers = $this->paymentCreatedSignatureHeaders((string) $mpPaymentId, 'req-donate-qr-created', 'wh-secret-test');
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query(['data.id' => (string) $mpPaymentId]), [
+            'action' => 'payment.created',
+            'data_id' => (string) $mpPaymentId,
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $payment->refresh();
+        $this->assertSame('approved', $payment->status);
+        $this->assertSame((string) $mpPaymentId, $payment->mp_payment_id);
+        $this->assertNotNull($payment->paid_at);
+    }
+
+    public function test_merchant_order_closed_marks_donation_once_paid_when_signed_with_qr_secret(): void
+    {
+        $this->seed(DonationTierSeeder::class);
+        config([
+            'services.mercadopago.webhook_secret' => 'wh-secret-checkout',
+            'services.mercadopago.webhook_secret_qr_payment' => 'wh-secret-qr',
+            'services.mercadopago.qr_payment_client_id' => '2333034981366591',
+            'services.mercadopago.access_token' => 'test-access-token',
+        ]);
+
+        $tier = DonationTier::where('slug', 'cafe')->firstOrFail();
+        $payment = DonationPayment::create([
+            'donation_tier_id' => $tier->id,
+            'amount_cents' => 500000,
+            'status' => 'pending',
+        ]);
+
+        $merchantOrderId = 42085488099;
+        $headers = $this->paymentCreatedSignatureHeaders((string) $merchantOrderId, 'req-merchant-order-donate-qr', 'wh-secret-qr');
+
+        Http::fake([
+            'api.mercadopago.com/merchant_orders/'.$merchantOrderId => Http::response([
+                'id' => $merchantOrderId,
+                'status' => 'closed',
+                'external_reference' => 'donation_once_'.$payment->id,
+                'payments' => [
+                    ['id' => 88990011, 'status' => 'approved'],
+                ],
+            ], 200),
+        ]);
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query([
+            'data_id' => $merchantOrderId,
+            'type' => 'topic_merchant_order_wh',
+        ]), [
+            'action' => 'update',
+            'status' => 'closed',
+            'application_id' => '2333034981366591',
+            'type' => 'topic_merchant_order_wh',
+            'data_id' => (string) $merchantOrderId,
+            'data' => ['status' => 'closed'],
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $payment->refresh();
+        $this->assertSame('approved', $payment->status);
+        $this->assertSame('88990011', $payment->mp_payment_id);
     }
 
     public function test_payment_created_for_trip_sellado_marks_payment_and_trip_ready_when_approved(): void
@@ -460,6 +725,178 @@ class MercadoPagoWebhookTest extends TestCase
         ]);
 
         $this->assertSame(Trip::STATE_READY, $trip->fresh()->state);
+    }
+
+    public function test_payment_updated_for_trip_sellado_marks_trip_ready_when_approved(): void
+    {
+        config(['services.mercadopago.webhook_secret' => 'wh-secret-test']);
+
+        $driver = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'is_passenger' => 0,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_PENDING_PAYMENT,
+        ]);
+
+        $paymentId = 184993400950;
+        $headers = $this->paymentCreatedSignatureHeaders((string) $paymentId, 'req-sellado-updated', 'wh-secret-test');
+
+        $external = $this->hashedSelladoExternalReference($trip->id);
+        $this->stubMercadoPagoPayments([
+            $paymentId => $this->mercadoPagoPaymentPayload($external, $paymentId),
+        ]);
+
+        $this->postJson('/webhooks/mercadopago?data_id='.$paymentId, [
+            'action' => 'payment.updated',
+            'data_id' => (string) $paymentId,
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $this->assertDatabaseHas('payment_attempts', [
+            'trip_id' => $trip->id,
+            'payment_id' => $paymentId,
+            'payment_status' => PaymentAttempt::STATUS_COMPLETED,
+        ]);
+        $this->assertSame(Trip::STATE_READY, $trip->fresh()->state);
+    }
+
+    public function test_merchant_order_closed_marks_trip_sellado_ready_for_hashed_reference(): void
+    {
+        config([
+            'services.mercadopago.webhook_secret' => 'wh-secret-test',
+            'services.mercadopago.access_token' => 'test-access-token',
+        ]);
+
+        $driver = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'is_passenger' => 0,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_PENDING_PAYMENT,
+        ]);
+
+        $merchantOrderId = 45415219592;
+        $paymentId = 184993400950;
+        $headers = $this->paymentCreatedSignatureHeaders((string) $merchantOrderId, 'req-merchant-order-sellado', 'wh-secret-test');
+        $external = $this->hashedSelladoExternalReference($trip->id);
+
+        Http::fake([
+            'api.mercadopago.com/merchant_orders/'.$merchantOrderId => Http::response([
+                'id' => $merchantOrderId,
+                'status' => 'closed',
+                'external_reference' => $external,
+                'payments' => [
+                    ['id' => $paymentId, 'status' => 'approved'],
+                ],
+            ], 200),
+        ]);
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query([
+            'data_id' => $merchantOrderId,
+            'type' => 'topic_merchant_order_wh',
+        ]), [
+            'action' => 'update',
+            'status' => 'closed',
+            'type' => 'topic_merchant_order_wh',
+            'data_id' => (string) $merchantOrderId,
+            'data' => ['status' => 'closed'],
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $this->assertDatabaseHas('payment_attempts', [
+            'trip_id' => $trip->id,
+            'payment_id' => $paymentId,
+            'payment_status' => PaymentAttempt::STATUS_COMPLETED,
+        ]);
+        $this->assertSame(Trip::STATE_READY, $trip->fresh()->state);
+    }
+
+    public function test_order_processed_for_trip_sellado_qr_prefix_marks_trip_ready_when_accredited(): void
+    {
+        config(['services.mercadopago.webhook_secret_qr_payment' => 'wh-secret-qr-test']);
+
+        $driver = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'is_passenger' => 0,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_AWAITING_PAYMENT,
+        ]);
+
+        $orderId = 'ord-sellado-qr';
+        $headers = $this->orderProcessedSignatureHeaders($orderId, 'req-sellado-qr', 'wh-secret-qr-test');
+
+        $this->postJson('/webhooks/mercadopago?'.http_build_query(['data.id' => $orderId]), [
+            'action' => 'order.processed',
+            'data' => [
+                'external_reference' => 'trip_sellado_'.$trip->id,
+                'status' => 'processed',
+                'status_detail' => 'accredited',
+                'transactions' => [
+                    'payments' => [
+                        ['id' => 88001122],
+                    ],
+                ],
+            ],
+        ], $headers)
+            ->assertOk()
+            ->assertExactJson(['status' => 'success']);
+
+        $this->assertDatabaseHas('payment_attempts', [
+            'trip_id' => $trip->id,
+            'payment_id' => 88001122,
+            'payment_status' => PaymentAttempt::STATUS_COMPLETED,
+        ]);
+        $this->assertSame(Trip::STATE_READY, $trip->fresh()->state);
+    }
+
+    public function test_payment_created_for_trip_sellado_with_preapproval_id_still_routes_to_trip_not_club(): void
+    {
+        config(['services.mercadopago.webhook_secret' => 'wh-secret-test']);
+
+        $driver = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'is_passenger' => 0,
+            'state' => Trip::STATE_PENDING_PAYMENT,
+        ]);
+
+        $clubUser = User::factory()->create();
+        $this->seed(DonationTierSeeder::class);
+        DonationSubscription::create([
+            'user_id' => $clubUser->id,
+            'donation_tier_id' => DonationTier::where('slug', 'cafe')->firstOrFail()->id,
+            'mp_preapproval_id' => 'dummy-club-preapproval-on-payment',
+            'status' => 'authorized',
+            'transaction_amount_cents' => 500000,
+        ]);
+
+        $paymentId = 55001144;
+        $headers = $this->paymentCreatedSignatureHeaders((string) $paymentId, 'req-sellado-club-ref', 'wh-secret-test');
+
+        $external = $this->hashedSelladoExternalReference($trip->id);
+        $this->stubMercadoPagoPayments([
+            $paymentId => $this->mercadoPagoPaymentPayload($external, $paymentId, [
+                'preapproval_id' => 'dummy-club-preapproval-on-payment',
+            ]),
+        ]);
+
+        $this->postJson('/webhooks/mercadopago?data_id='.$paymentId, [
+            'action' => 'payment.created',
+            'data_id' => (string) $paymentId,
+        ], $headers)
+            ->assertOk();
+
+        $this->assertDatabaseHas('payment_attempts', [
+            'trip_id' => $trip->id,
+            'payment_id' => $paymentId,
+        ]);
+        $this->assertDatabaseMissing('donation_subscription_charges', [
+            'mp_payment_id' => (string) $paymentId,
+        ]);
     }
 
     public function test_payment_created_for_trip_sellado_persists_mercadopago_metadata_fields(): void

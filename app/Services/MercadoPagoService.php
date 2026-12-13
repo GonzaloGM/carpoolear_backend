@@ -2,15 +2,24 @@
 
 namespace STS\Services;
 
+use Illuminate\Support\Facades\Http;
 use MercadoPago\Client\Common\RequestOptions;
 use MercadoPago\Client\Order\OrderClient;
+use MercadoPago\Client\Payment\PaymentClient;
+use MercadoPago\Client\PreApproval\PreApprovalClient;
+use MercadoPago\Client\PreApprovalPlan\PreApprovalPlanClient;
 use MercadoPago\Client\Preference\PreferenceClient;
 use MercadoPago\Exceptions\MPApiException;
 use MercadoPago\MercadoPagoConfig;
 use STS\Models\Campaign;
+use STS\Models\DonationPayment;
+use STS\Models\DonationSubscription;
+use STS\Models\DonationTier;
 
 class MercadoPagoService
 {
+    private const MANUAL_VALIDATION_ITEM_TITLE = 'Validación manual de identidad Carpoolear';
+
     private $accessToken;
 
     private $client;
@@ -79,15 +88,17 @@ class MercadoPagoService
         if ($baseUrl === '') {
             throw new \InvalidArgumentException('carpoolear.frontend_url must be set for MercadoPago sellado (auto_return requires valid back_urls.success)');
         }
+        $tripUrl = $baseUrl.'/app/trips/'.$trip->id;
+        $paidTripUrl = $tripUrl.'?sellado_paid=1';
         $selladoUrls = [
-            'success' => $baseUrl.'/app/trips/'.$trip->id,
-            'failure' => $baseUrl.'/app/trips/'.$trip->id,
-            'pending' => $baseUrl.'/app/trips/'.$trip->id,
+            'success' => $paidTripUrl,
+            'failure' => $tripUrl,
+            'pending' => $paidTripUrl,
         ];
         $preferenceData = [
             'items' => [
                 [
-                    'title' => 'Sellado Carpoolear',
+                    'title' => 'Un litro para Carpoolear',
                     'quantity' => 1,
                     'unit_price' => floatval($amountInCents) / 100,
                     'currency_id' => 'ARS',
@@ -97,6 +108,10 @@ class MercadoPagoService
             'auto_return' => 'approved',
             'external_reference' => $this->createHashedExternalReferenceForSellado((int) $trip->id),
         ];
+        $backendUrl = rtrim((string) config('app.url'), '/');
+        if ($backendUrl !== '') {
+            $preferenceData['notification_url'] = $backendUrl.'/webhooks/mercadopago?source_news=webhooks';
+        }
 
         return $this->createPaymentPreference($preferenceData);
     }
@@ -215,7 +230,7 @@ class MercadoPagoService
         $preferenceData = [
             'items' => [
                 [
-                    'title' => 'Validación manual de identidad',
+                    'title' => self::MANUAL_VALIDATION_ITEM_TITLE,
                     'quantity' => 1,
                     'unit_price' => floatval($amountInCents) / 100,
                     'currency_id' => 'ARS',
@@ -251,36 +266,115 @@ class MercadoPagoService
      */
     public function createQrOrderForManualValidation(int $requestId, ?int $amountInCents = null): array
     {
-        $qrAccessToken = config('services.mercadopago.qr_payment_access_token', '');
-        if ($qrAccessToken === '' || $qrAccessToken === null) {
-            throw new \InvalidArgumentException('Mercado Pago QR payment access token is not configured (MERCADO_PAGO_QR_PAYMENT_ACCESS_TOKEN)');
-        }
-        $posExternalId = config('carpoolear.qr_payment_pos_external_id', '');
-        if ($posExternalId === '' || $posExternalId === null) {
-            throw new \InvalidArgumentException('QR POS external_id is not configured');
-        }
         if ($amountInCents === null) {
             $amountInCents = config('carpoolear.manual_identity_validation_cost_cents', 0);
         }
         if ($amountInCents <= 0) {
             throw new \InvalidArgumentException('Manual identity validation cost must be positive');
         }
-        // Mercado Pago QR Orders API minimum amount is 15.00 (see error "Amount must be greater than or equal to 15.00")
-        $minAmountCents = 1500;
-        if ($amountInCents < $minAmountCents) {
+
+        $order = $this->createQrOrder(
+            $amountInCents,
+            'manual_validation_'.$requestId,
+            self::MANUAL_VALIDATION_ITEM_TITLE,
+            'manual_qr_'.$requestId.'_'.uniqid('', true),
+        );
+
+        return [
+            'request_id' => $requestId,
+            'order_id' => $order['order_id'],
+            'qr_data' => $order['qr_data'],
+            'payment_id' => $order['mp_payment_id'],
+        ];
+    }
+
+    /**
+     * Create a Mercado Pago QR order for Un litro (sellado) on a trip.
+     *
+     * @return array{trip_id: int, order_id: string, qr_data: string, payment_id: string|null}
+     */
+    public function createQrOrderForSellado($trip, ?int $amountInCents = null): array
+    {
+        if ($amountInCents === null) {
+            $amountInCents = (int) config('carpoolear.module_trip_creation_payment_amount_cents');
+        }
+
+        $order = $this->createQrOrder(
+            $amountInCents,
+            'trip_sellado_'.$trip->id,
+            QrPaymentCashRegister::UN_LITRO_POS_NAME,
+            'sellado_qr_'.$trip->id.'_'.uniqid('', true),
+            QrPaymentCashRegister::UN_LITRO_POS_EXTERNAL_ID,
+            QrPaymentCashRegister::UN_LITRO_POS_NAME,
+        );
+
+        return [
+            'trip_id' => (int) $trip->id,
+            'order_id' => $order['order_id'],
+            'qr_data' => $order['qr_data'],
+            'payment_id' => $order['mp_payment_id'],
+        ];
+    }
+
+    /**
+     * Create a Mercado Pago QR order for a one-time platform donation.
+     *
+     * @return array{payment_id: int, order_id: string, qr_data: string}
+     */
+    public function createQrOrderForPlatformDonation(DonationPayment $payment): array
+    {
+        $payment->loadMissing('tier');
+        $order = $this->createQrOrder(
+            (int) $payment->amount_cents,
+            'donation_once_'.$payment->id,
+            PlatformDonationMercadoPagoLabel::oneTimeTitle($payment->tier),
+            'donation_qr_'.$payment->id.'_'.uniqid('', true),
+            QrPaymentCashRegister::DONATION_POS_EXTERNAL_ID,
+            QrPaymentCashRegister::DONATION_POS_NAME,
+        );
+
+        return [
+            'payment_id' => (int) $payment->id,
+            'order_id' => $order['order_id'],
+            'qr_data' => $order['qr_data'],
+        ];
+    }
+
+    /**
+     * @return array{order_id: string, qr_data: string, mp_payment_id: string|null}
+     */
+    private function createQrOrder(
+        int $amountInCents,
+        string $externalReference,
+        string $description,
+        string $idempotencyKey,
+        ?string $posExternalId = null,
+        ?string $posName = null
+    ): array {
+        $qrAccessToken = config('services.mercadopago.qr_payment_access_token', '');
+        if ($qrAccessToken === '' || $qrAccessToken === null) {
+            throw new \InvalidArgumentException('Mercado Pago QR payment access token is not configured (MERCADO_PAGO_QR_PAYMENT_ACCESS_TOKEN)');
+        }
+        if ($amountInCents < 1500) {
             throw new \InvalidArgumentException(
-                'Mercado Pago QR orders require amount >= 15.00. Got '.($amountInCents / 100).'. Set MANUAL_IDENTITY_VALIDATION_COST_CENTS >= 1500.'
+                'Mercado Pago QR orders require amount >= 15.00. Got '.($amountInCents / 100).'.'
             );
+        }
+        if ($posExternalId === null) {
+            $posExternalId = config('carpoolear.qr_payment_pos_external_id', '');
+        } else {
+            (new QrPaymentCashRegister)->ensure($qrAccessToken, $posExternalId, (string) $posName);
+        }
+        if ($posExternalId === '' || $posExternalId === null) {
+            throw new \InvalidArgumentException('QR POS external_id is not configured');
         }
 
         $amount = number_format(floatval($amountInCents) / 100, 2, '.', '');
-        // Orders API allows only alphanumeric/underscore (max 64 chars); colon is rejected
-        $externalReference = 'manual_validation_'.$requestId;
 
         $orderPayload = [
             'type' => 'qr',
             'total_amount' => $amount,
-            'description' => 'Validación manual de identidad',
+            'description' => $description,
             'external_reference' => $externalReference,
             'expiration_time' => 'PT15M',
             'config' => [
@@ -296,7 +390,7 @@ class MercadoPagoService
             ],
             'items' => [
                 [
-                    'title' => 'Validación manual de identidad',
+                    'title' => $description,
                     'unit_price' => $amount,
                     'quantity' => 1,
                     'unit_measure' => 'unit',
@@ -306,9 +400,8 @@ class MercadoPagoService
 
         $requestOptions = new RequestOptions;
         $requestOptions->setAccessToken($qrAccessToken);
-        // SDK expects lowercase key: getIdempotencyKey() checks array_change_key_case($headers) but returns $headers[strtolower($key)]
         $requestOptions->setCustomHeaders([
-            'x-idempotency-key' => 'manual_qr_'.$requestId.'_'.uniqid('', true),
+            'x-idempotency-key' => $idempotencyKey,
         ]);
 
         $this->ensureOrderClient();
@@ -326,11 +419,11 @@ class MercadoPagoService
             throw $e;
         }
 
-        $paymentId = null;
+        $mpPaymentId = null;
         if (is_object($order->transactions) && isset($order->transactions->payments) && is_array($order->transactions->payments)) {
             $first = $order->transactions->payments[0] ?? null;
             if ($first && isset($first->id)) {
-                $paymentId = $first->id;
+                $mpPaymentId = $first->id;
             }
         }
 
@@ -346,10 +439,372 @@ class MercadoPagoService
         }
 
         return [
-            'request_id' => $requestId,
             'order_id' => $order->id ?? '',
             'qr_data' => $qrData,
-            'payment_id' => $paymentId,
+            'mp_payment_id' => $mpPaymentId,
         ];
+    }
+
+    /**
+     * Create a payment preference for platform donations (one-time).
+     */
+    public function createPaymentPreferenceForPlatformDonation(DonationPayment $payment): \MercadoPago\Resources\Preference
+    {
+        $payment->loadMissing('tier');
+        $tierSlug = $payment->tier?->slug ?? 'unknown';
+
+        $baseUrl = rtrim(config('carpoolear.frontend_url'), '/');
+        if ($baseUrl === '') {
+            throw new \InvalidArgumentException('carpoolear.frontend_url must be set for platform donation checkout');
+        }
+
+        $donationUrls = [
+            'success' => $baseUrl.'/trips?donation=success',
+            'failure' => $baseUrl.'/trips?donation=failed',
+            'pending' => $baseUrl.'/trips?donation=pending',
+        ];
+
+        $preferenceData = [
+            'items' => [
+                [
+                    'title' => PlatformDonationMercadoPagoLabel::oneTimeTitle($payment->tier),
+                    'quantity' => 1,
+                    'unit_price' => floatval($payment->amount_cents) / 100,
+                    'currency_id' => 'ARS',
+                ],
+            ],
+            'back_urls' => $donationUrls,
+            'auto_return' => 'approved',
+            'external_reference' => $this->createHashedExternalReferenceForPlatformDonation(
+                $payment->id,
+                'once',
+                $payment->user_id ?? 'Anonymous',
+                $tierSlug
+            ),
+        ];
+
+        return $this->createPaymentPreference($preferenceData);
+    }
+
+    public function clubCarpoolearWelcomeReturnUrl(string $result = 'success'): string
+    {
+        $baseUrl = rtrim((string) config('carpoolear.frontend_url'), '/');
+        if ($baseUrl === '') {
+            throw new \InvalidArgumentException('carpoolear.frontend_url must be set for Club Carpoolear welcome return URL');
+        }
+
+        $normalizedResult = match ($result) {
+            'success', 'failed', 'pending' => $result,
+            default => 'success',
+        };
+
+        return $baseUrl.'/app/club-carpoolear/welcome?result='.$normalizedResult;
+    }
+
+    /**
+     * Payload for Mercado Pago preapproval plan creation.
+     *
+     * @return array<string, mixed>
+     */
+    public function buildPreapprovalPlanRequest(DonationTier $tier): array
+    {
+        $amount = floatval($tier->amount_cents) / 100;
+        $baseUrl = rtrim((string) config('app.url'), '/');
+
+        return [
+            'reason' => PlatformDonationMercadoPagoLabel::recurringReason($tier),
+            'auto_recurring' => [
+                'frequency' => 1,
+                'frequency_type' => 'months',
+                'transaction_amount' => $amount,
+                'currency_id' => 'ARS',
+            ],
+            'back_url' => $this->clubCarpoolearWelcomeReturnUrl('success'),
+            'notification_url' => $baseUrl.'/webhooks/mercadopago?source_news=webhooks',
+        ];
+    }
+
+    /**
+     * Create a Mercado Pago preapproval plan for a donation tier.
+     */
+    public function createPreapprovalPlan(DonationTier $tier): \MercadoPago\Resources\PreApprovalPlan
+    {
+        $this->ensureConfigured();
+
+        $client = new PreApprovalPlanClient;
+        $requestOptions = new RequestOptions;
+        $requestOptions->setAccessToken($this->accessToken);
+
+        return $client->create($this->buildPreapprovalPlanRequest($tier), $requestOptions);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getPreapprovalPlan(string $planId): ?array
+    {
+        $this->ensureConfigured();
+
+        try {
+            $response = Http::withToken($this->accessToken)
+                ->acceptJson()
+                ->get('https://api.mercadopago.com/preapproval_plan/'.$planId);
+
+            if (! $response->successful()) {
+                \Log::error('MercadoPago getPreapprovalPlan error', [
+                    'plan_id' => $planId,
+                    'status' => $response->status(),
+                    'response' => $response->body(),
+                ]);
+
+                return null;
+            }
+
+            $payload = $response->json();
+
+            return is_array($payload) ? $payload : null;
+        } catch (\Throwable $e) {
+            \Log::error('MercadoPago getPreapprovalPlan error', [
+                'plan_id' => $planId,
+                'message' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
+     * Build hosted checkout URL for a tier's shared Mercado Pago preapproval plan.
+     *
+     * All users on the same tier (cafe, beer, food) share one plan id on donation_tiers.
+     * Each user gets their own MP preapproval after checkout; do not append external_reference
+     * here — Mercado Pago rejects long hashed references on this URL (404 checkout page).
+     */
+    public function createPreapprovalCheckoutUrl(DonationSubscription $subscription): string
+    {
+        $subscription->loadMissing('tier');
+        $planId = $subscription->mp_preapproval_plan_id ?? $subscription->tier?->mp_preapproval_plan_id;
+
+        if (empty($planId)) {
+            throw new \InvalidArgumentException('Mercado Pago preapproval plan ID is not configured for this tier');
+        }
+
+        if (empty($subscription->external_reference)) {
+            $tierSlug = $subscription->tier?->slug ?? 'unknown';
+            $subscription->external_reference = $this->createHashedExternalReferenceForPlatformDonation(
+                $subscription->id,
+                'monthly',
+                $subscription->user_id ?? 'Anonymous',
+                $tierSlug
+            );
+            $subscription->save();
+        }
+
+        return 'https://www.mercadopago.com.ar/subscriptions/checkout?'
+            .http_build_query(['preapproval_plan_id' => $planId]);
+    }
+
+    /**
+     * Update the recurring amount on an existing preapproval subscription.
+     */
+    public function updatePreapprovalAmount(string $mpPreapprovalId, int $amountCents): \MercadoPago\Resources\PreApproval
+    {
+        $this->ensureConfigured();
+
+        $client = new PreApprovalClient;
+        $requestOptions = new RequestOptions;
+        $requestOptions->setAccessToken($this->accessToken);
+
+        return $client->update($mpPreapprovalId, [
+            'auto_recurring' => [
+                'transaction_amount' => floatval($amountCents) / 100,
+                'currency_id' => 'ARS',
+            ],
+        ], $requestOptions);
+    }
+
+    /**
+     * @param  array<string, string|int>  $query
+     * @return list<array<string, mixed>>
+     */
+    public function searchAuthorizedPayments(array $query): array
+    {
+        $this->ensureConfigured();
+
+        try {
+            $response = Http::withToken($this->accessToken)
+                ->acceptJson()
+                ->get('https://api.mercadopago.com/authorized_payments/search', $query);
+
+            if (! $response->successful()) {
+                \Log::error('MercadoPago searchAuthorizedPayments error', [
+                    'query' => $query,
+                    'status' => $response->status(),
+                    'response' => $response->body(),
+                ]);
+
+                return [];
+            }
+
+            $results = $response->json('results');
+
+            return is_array($results) ? array_values(array_filter($results, 'is_array')) : [];
+        } catch (\Throwable $e) {
+            \Log::error('MercadoPago searchAuthorizedPayments error', [
+                'query' => $query,
+                'message' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getAuthorizedPayment(string $id): ?array
+    {
+        $this->ensureConfigured();
+
+        $maxAttempts = 3;
+
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $direct = $this->fetchAuthorizedPaymentDirect($id);
+            if ($direct !== null) {
+                return $direct;
+            }
+
+            $fromSearch = $this->fetchAuthorizedPaymentFromSearchById($id);
+            if ($fromSearch !== null) {
+                return $fromSearch;
+            }
+
+            if ($attempt < $maxAttempts) {
+                $this->pauseForAuthorizedPaymentConsistency();
+            }
+        }
+
+        \Log::error('MercadoPago getAuthorizedPayment not found after retries', ['id' => $id]);
+
+        return null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function fetchAuthorizedPaymentDirect(string $id): ?array
+    {
+        try {
+            $response = Http::withToken($this->accessToken)
+                ->acceptJson()
+                ->get('https://api.mercadopago.com/authorized_payments/'.$id);
+
+            if ($response->successful()) {
+                $payload = $response->json();
+
+                return is_array($payload) ? $payload : null;
+            }
+
+            if ($response->status() !== 404) {
+                \Log::error('MercadoPago getAuthorizedPayment error', [
+                    'id' => $id,
+                    'status' => $response->status(),
+                    'response' => $response->body(),
+                ]);
+            }
+
+            return null;
+        } catch (\Throwable $e) {
+            \Log::error('MercadoPago getAuthorizedPayment error', [
+                'id' => $id,
+                'message' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function fetchAuthorizedPaymentFromSearchById(string $id): ?array
+    {
+        $results = $this->searchAuthorizedPayments(['id' => $id]);
+
+        return $results[0] ?? null;
+    }
+
+    private function pauseForAuthorizedPaymentConsistency(): void
+    {
+        if (app()->environment('testing')) {
+            return;
+        }
+
+        sleep(1);
+    }
+
+    public function getPreapproval(string $id): ?array
+    {
+        $this->ensureConfigured();
+
+        try {
+            $client = new PreApprovalClient;
+            $requestOptions = new RequestOptions;
+            $requestOptions->setAccessToken($this->accessToken);
+            $preapproval = $client->get($id, $requestOptions);
+            $content = $preapproval->getResponse()?->getContent();
+
+            return is_array($content) ? $content : json_decode((string) $content, true);
+        } catch (MPApiException $e) {
+            \Log::error('MercadoPago getPreapproval error', [
+                'id' => $id,
+                'message' => $e->getMessage(),
+                'response' => $e->getApiResponse()->getContent(),
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getPayment(string $id): ?array
+    {
+        $this->ensureConfigured();
+
+        try {
+            $client = new PaymentClient;
+            $requestOptions = new RequestOptions;
+            $requestOptions->setAccessToken($this->accessToken);
+            $payment = $client->get($id, $requestOptions);
+            $content = $payment->getResponse()?->getContent();
+
+            return is_array($content) ? $content : json_decode((string) $content, true);
+        } catch (MPApiException $e) {
+            \Log::error('MercadoPago getPayment error', [
+                'id' => $id,
+                'message' => $e->getMessage(),
+                'response' => $e->getApiResponse()->getContent(),
+            ]);
+
+            return null;
+        }
+    }
+
+    /**
+     * Decoded format: "Donación Plataforma ID: {id}; Tipo: {once|monthly}; User ID: {id}; Tier: {slug}"
+     */
+    public function createHashedExternalReferenceForPlatformDonation(int $recordId, string $type, $userId, string $tierSlug): string
+    {
+        $referenceString = sprintf(
+            'Donación Plataforma ID: %d; Tipo: %s; User ID: %s; Tier: %s',
+            $recordId,
+            $type,
+            $userId,
+            $tierSlug
+        );
+
+        return $this->buildHashedReference($referenceString);
     }
 }

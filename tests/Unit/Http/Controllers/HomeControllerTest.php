@@ -34,6 +34,7 @@ class HomeControllerTest extends TestCase
             'auto rojo' => ['autoRojo', 'auto-rojo'],
             'plataforma faq' => ['plataformaPreguntasFrecuentes', 'plataforma-preguntas-frecuentes'],
             'division de gastos' => ['divisionDeGastos', 'division-de-gastos'],
+            'un litro para carpoolear' => ['unLitroParaCarpoolear', 'un-litro-para-carpoolear'],
             'verificacion cuenta' => ['verificacionCuenta', 'verificacion-cuenta'],
             'plataforma recomendaciones' => ['plataformaRecomendaciones', 'plataforma-recomendaciones'],
             'plataforma terminos' => ['plataformaTerminosYCondiciones', 'plataforma-terminos-condiciones'],
@@ -78,9 +79,10 @@ class HomeControllerTest extends TestCase
         $this->assertSame('home', $response->getName());
     }
 
-    public function test_aportar_page_is_reachable_and_legacy_donar_redirects(): void
+    public function test_aportar_and_donate_render_the_public_donation_page(): void
     {
         $this->get('/aportar')->assertOk();
+        $this->get('/donate')->assertOk();
         $this->get('/donar')->assertRedirect('/aportar');
     }
 

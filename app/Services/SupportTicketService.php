@@ -3,13 +3,15 @@
 namespace STS\Services;
 
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use STS\Models\SupportTicket;
 use STS\Models\SupportTicketAttachment;
 use STS\Models\SupportTicketReply;
 use STS\Models\User;
+use STS\Support\SupportTicketAutoCloseMessage;
 use STS\Support\SupportTicketOpeningAutoReply;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
-use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 class SupportTicketService
@@ -137,7 +139,6 @@ class SupportTicketService
         $ticket->unread_for_admin = 0;
         $ticket->last_reply_at = now();
         $ticket->updated_by = $actorUserId;
-        $this->clearTicketAssignment($ticket);
     }
 
     /**
@@ -203,17 +204,10 @@ class SupportTicketService
 
     public function assignTicketToAdmin(SupportTicket $ticket, User $admin): void
     {
-        if ($ticket->isAssignmentExpired()) {
-            $this->clearTicketAssignment($ticket);
-            $ticket->save();
-        }
+        $takeover = $ticket->hasActiveAssignment() && ! $ticket->isAssignedTo($admin->id);
 
-        if (! $this->ticketIsAssignableByAdmin($ticket)) {
+        if (! $takeover && ! $this->ticketIsAssignableByAdmin($ticket)) {
             throw new UnprocessableEntityHttpException('Ticket cannot be assigned');
-        }
-
-        if ($ticket->hasActiveAssignment() && ! $ticket->isAssignedTo($admin->id)) {
-            throw new ConflictHttpException('Ticket is already assigned to another admin');
         }
 
         $ticket->assigned_to_user_id = $admin->id;
@@ -243,19 +237,57 @@ class SupportTicketService
         $ticket->assigned_at = null;
     }
 
+    /** Assignments persist until unassign, resolve, or close — no timed auto-release. */
     public function releaseExpiredAssignments(): int
     {
-        $timeoutMinutes = (int) config('carpoolear.support_ticket_assignment_timeout_minutes', 10);
-        $threshold = now()->subMinutes($timeoutMinutes);
+        return 0;
+    }
 
-        return SupportTicket::query()
-            ->whereNotNull('assigned_to_user_id')
-            ->whereNotNull('assigned_at')
-            ->where('assigned_at', '<=', $threshold)
-            ->update([
-                'assigned_to_user_id' => null,
-                'assigned_at' => null,
-                'updated_at' => now(),
-            ]);
+    /**
+     * Timestamp of the ticket owner's most recent reply, or null if the owner
+     * has never replied. Used to detect user inactivity regardless of admin replies.
+     */
+    public function latestUserReplyAt(SupportTicket $ticket): ?Carbon
+    {
+        return $ticket->replies()
+            ->where('is_admin', false)
+            ->orderByDesc('id')
+            ->value('created_at');
+    }
+
+    /**
+     * Closes a ticket left waiting on the user: appends the automated closing
+     * message, sets it to Cerrado and releases any active assignment.
+     */
+    public function closeTicketForUserInactivity(SupportTicket $ticket): bool
+    {
+        $actorUserId = $this->resolveAutoReplyActorUserId();
+        if ($actorUserId === null) {
+            return false;
+        }
+
+        $message = SupportTicketAutoCloseMessage::forUser($ticket->user?->name);
+
+        return DB::transaction(function () use ($ticket, $actorUserId, $message) {
+            if (! $this->ticketAlreadyHasReplyWithMessageMarkdown($ticket->id, $message)) {
+                SupportTicketReply::create([
+                    'ticket_id' => $ticket->id,
+                    'user_id' => $actorUserId,
+                    'is_admin' => true,
+                    'message_markdown' => $message,
+                    'created_by' => null,
+                ]);
+            }
+
+            $ticket->status = 'Cerrado';
+            $ticket->closed_at = now();
+            $ticket->closed_by = $actorUserId;
+            $ticket->last_reply_at = now();
+            $ticket->updated_by = $actorUserId;
+            $this->clearTicketAssignment($ticket);
+            $ticket->save();
+
+            return true;
+        });
     }
 }

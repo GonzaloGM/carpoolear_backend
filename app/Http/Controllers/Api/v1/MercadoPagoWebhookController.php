@@ -8,8 +8,11 @@ use Log;
 use MercadoPago\Client\Payment\PaymentClient;
 use MercadoPago\MercadoPagoConfig;
 use STS\Http\Controllers\Controller;
+use STS\Jobs\ReconcileClubSubscriptionInvoiceJob;
+use STS\Jobs\ReconcileClubSubscriptionPaymentJob;
 use STS\Models\Campaign;
 use STS\Models\CampaignDonation;
+use STS\Models\DonationSubscription;
 use STS\Models\ManualIdentityValidation;
 use STS\Models\PaymentAttempt;
 use STS\Models\Trip;
@@ -17,6 +20,10 @@ use STS\Services\FriendTripAlertService;
 use STS\Services\IdentityVerificationOutcome;
 use STS\Services\Logic\ConversationsManager;
 use STS\Services\Logic\TripsManager;
+use STS\Services\MercadoPagoService;
+use STS\Services\PlatformDonationMercadoPagoLabel;
+use STS\Services\PlatformDonationService;
+use STS\Services\SelladoPaymentApplier;
 
 class MercadoPagoWebhookController extends Controller
 {
@@ -26,10 +33,20 @@ class MercadoPagoWebhookController extends Controller
 
     protected $paymentClient;
 
-    public function __construct(TripsManager $tripLogic, ConversationsManager $conversationManager)
-    {
+    protected $mercadoPagoService;
+
+    protected $platformDonationService;
+
+    public function __construct(
+        TripsManager $tripLogic,
+        ConversationsManager $conversationManager,
+        MercadoPagoService $mercadoPagoService,
+        PlatformDonationService $platformDonationService
+    ) {
         $this->tripLogic = $tripLogic;
         $this->conversationManager = $conversationManager;
+        $this->mercadoPagoService = $mercadoPagoService;
+        $this->platformDonationService = $platformDonationService;
 
         // Initialize Mercado Pago SDK
         MercadoPagoConfig::setAccessToken(config('services.mercadopago.access_token'));
@@ -38,6 +55,12 @@ class MercadoPagoWebhookController extends Controller
 
     public function handle(Request $request)
     {
+        Log::info('MercadoPago webhook received', [
+            'type' => $request->query('type') ?? $request->input('type'),
+            'action' => $request->input('action'),
+            'data.id' => $this->signedWebhookDataId($request) ?? $this->webhookResourceId($request),
+        ]);
+
         // Handle order.processed (QR/Orders API) - sent when QR order is paid
         if ($request->input('action') === 'order.processed') {
             try {
@@ -68,8 +91,42 @@ class MercadoPagoWebhookController extends Controller
             }
         }
 
-        // Only process payment.created (Payments API / Checkout Pro)
-        if ($request->input('action') !== 'payment.created') {
+        $action = $request->input('action');
+
+        if ($webhookType === 'subscription_preapproval' || $action === 'subscription_preapproval') {
+            try {
+                return $this->handleSubscriptionPreapprovalWebhook($request);
+            } catch (\Throwable $e) {
+                Log::error('MercadoPago subscription_preapproval webhook failed', [
+                    'message' => $e->getMessage(),
+                    'file' => $e->getFile(),
+                    'line' => $e->getLine(),
+                ]);
+
+                return response()->json(['error' => 'Internal error'], 500);
+            }
+        }
+
+        if ($webhookType === 'subscription_authorized_payment' || $action === 'subscription_authorized_payment') {
+            try {
+                return $this->handleSubscriptionAuthorizedPaymentWebhook($request);
+            } catch (\Throwable $e) {
+                Log::error('MercadoPago subscription_authorized_payment webhook failed', [
+                    'message' => $e->getMessage(),
+                    'file' => $e->getFile(),
+                    'line' => $e->getLine(),
+                ]);
+
+                return response()->json(['error' => 'Internal error'], 500);
+            }
+        }
+
+        if (! in_array($action, ['payment.created', 'payment.updated'], true)) {
+            return response()->json(['status' => 'success']);
+        }
+
+        $paymentId = $this->webhookResourceId($request);
+        if ($action === 'payment.updated' && empty($paymentId)) {
             return response()->json(['status' => 'success']);
         }
 
@@ -79,7 +136,6 @@ class MercadoPagoWebhookController extends Controller
 
             return response()->json(['error' => 'Invalid request'], 400);
         }
-        $paymentId = $request->input('data_id');
         if (! $paymentId) {
             Log::error('No payment ID in webhook request');
 
@@ -99,24 +155,65 @@ class MercadoPagoWebhookController extends Controller
             return $this->handleManualValidationPayment($mpPayment);
         }
 
-        // parse external reference to determine payment type
-        $decodedReference = $this->parseExternalReference($externalReference);
-
-        if (! $decodedReference) {
-            Log::error('Failed to parse external reference', ['external_reference' => $externalReference]);
-
-            return response()->json(['error' => 'Invalid external reference'], 400);
+        if ($this->isDonationOnceQrExternalReference($externalReference)) {
+            return $this->handleDonationOnceQrPayment($mpPayment);
         }
 
-        if (stripos($decodedReference, 'sellado') !== false) {
+        if ($this->isSelladoQrExternalReference($externalReference)) {
             return $this->handleTripPayment($mpPayment);
-        } elseif (stripos($decodedReference, 'campaña') !== false) {
-            return $this->handleCampaignDonation($mpPayment);
         }
 
-        Log::error('Unknown payment type in external reference', ['external_reference' => $externalReference, 'decoded_reference' => $decodedReference]);
+        if ($externalReference !== '') {
+            $decodedReference = $this->parseExternalReference($externalReference);
 
-        return response()->json(['error' => 'Unknown payment type'], 400);
+            if (! $decodedReference) {
+                Log::error('Failed to parse external reference', ['external_reference' => $externalReference]);
+
+                return response()->json(['error' => 'Invalid external reference'], 400);
+            }
+
+            if (stripos($decodedReference, 'sellado') !== false) {
+                return $this->handleTripPayment($mpPayment);
+            } elseif (stripos($decodedReference, 'campaña') !== false) {
+                if ($action !== 'payment.created') {
+                    return response()->json(['status' => 'success']);
+                }
+
+                return $this->handleCampaignDonation($mpPayment);
+            } elseif (stripos($decodedReference, 'plataforma') !== false) {
+                return $this->handlePlatformDonationPayment($mpPayment);
+            }
+
+            Log::error('Unknown payment type in external reference', ['external_reference' => $externalReference, 'decoded_reference' => $decodedReference]);
+
+            return response()->json(['error' => 'Unknown payment type'], 400);
+        }
+
+        $preapprovalId = $this->resolveClubPreapprovalIdFromPayment($mpPayment);
+        if ($preapprovalId && DonationSubscription::query()->where('mp_preapproval_id', $preapprovalId)->exists()) {
+            $this->platformDonationService->handleSubscriptionAuthorizedPayment($mpPayment);
+
+            return response()->json(['status' => 'success']);
+        }
+
+        if ($this->looksLikeClubSubscriptionPayment($mpPayment)) {
+            if ($this->platformDonationService->handleClubSubscriptionPaymentViaInvoiceSearch($mpPayment, (string) $paymentId)) {
+                return response()->json(['status' => 'success']);
+            }
+
+            ReconcileClubSubscriptionPaymentJob::dispatch((string) $paymentId);
+
+            return response()->json(['status' => 'success']);
+        }
+
+        Log::info('Unreferenced MercadoPago payment ignored', [
+            'payment_id' => $paymentId,
+            'preapproval_id' => $preapprovalId,
+            'point_of_interaction_type' => $this->pointOfInteractionType($mpPayment),
+            'description' => $mpPayment['description'] ?? null,
+        ]);
+
+        return response()->json(['status' => 'success']);
     }
 
     /**
@@ -161,10 +258,51 @@ class MercadoPagoWebhookController extends Controller
     }
 
     /**
+     * Query id Mercado Pago signed in x-signature (`data.id` or `data_id`).
+     * Body ids are not used here — only the query string MP HMAC'd.
+     */
+    protected function signedWebhookDataId(Request $request): ?string
+    {
+        $dataId = $request->query->get('data.id')
+            ?? $request->query('data.id')
+            ?? $request->query('data_id')
+            ?? $request->query->get('data_id');
+
+        if ($dataId === null || $dataId === '') {
+            return null;
+        }
+
+        return (string) $dataId;
+    }
+
+    /**
+     * Resource id for fetching a payment or preapproval.
+     * Prefer the signed query id; fall back to body `data.id` / `data_id`.
+     */
+    protected function webhookResourceId(Request $request): ?string
+    {
+        $signedId = $this->signedWebhookDataId($request);
+        if ($signedId !== null) {
+            return $signedId;
+        }
+
+        $bodyId = $request->input('data.id')
+            ?? $request->input('data_id')
+            ?? data_get($request->all(), 'data.id');
+
+        if ($bodyId === null || $bodyId === '') {
+            return null;
+        }
+
+        return (string) $bodyId;
+    }
+
+    /**
      * Verify webhook signature from MercadoPago.
      *
      * @param  bool  $isOrderWebhook  True for Orders API (QR), false for Payments API (Checkout Pro / Sellado).
-     *                                Orders API uses data.id in query (lowercased); Payments API uses data_id.
+     *                                Orders API uses data.id in query (lowercased); Payments/subscriptions use
+     *                                query data.id or data_id (the id MP signed).
      * @param  array<int, string>|null  $secretCandidates  Secrets to try, in order. Defaults from webhook type.
      */
     protected function verifyMercadoPagoRequest(Request $request, bool $isOrderWebhook = false, ?array $secretCandidates = null)
@@ -179,8 +317,7 @@ class MercadoPagoWebhookController extends Controller
                 ?? $request->input('data.id');
             $dataId = $dataId ? strtolower($dataId) : null;
         } else {
-            // Payments API (Checkout Pro, Sellado): data_id from query params
-            $dataId = $request->query('data_id');
+            $dataId = $this->signedWebhookDataId($request);
         }
 
         if (! $xSignature || ! $xRequestId || ! $dataId) {
@@ -294,6 +431,77 @@ class MercadoPagoWebhookController extends Controller
             || strpos($externalReference, 'manual_validation_') === 0;
     }
 
+    protected function isDonationOnceQrExternalReference(string $externalReference): bool
+    {
+        return str_starts_with($externalReference, 'donation_once_');
+    }
+
+    protected function isSelladoQrExternalReference(string $externalReference): bool
+    {
+        return (bool) preg_match('/^trip_sellado_\d+$/', $externalReference);
+    }
+
+    protected function tripIdFromSelladoQrExternalReference(string $externalReference): ?int
+    {
+        if (preg_match('/^trip_sellado_(\d+)$/', $externalReference, $matches)) {
+            return (int) $matches[1];
+        }
+
+        return null;
+    }
+
+    protected function routeAccreditedQrCompatiblePayment(string $externalReference, mixed $paymentId, string $statusDetail)
+    {
+        $approvedPayload = [
+            'id' => $paymentId,
+            'status' => 'approved',
+            'status_detail' => $statusDetail,
+            'external_reference' => $externalReference,
+        ];
+
+        if ($this->isManualValidationExternalReference($externalReference)) {
+            return $this->handleManualValidationPayment($approvedPayload);
+        }
+
+        if ($this->isDonationOnceQrExternalReference($externalReference)) {
+            return $this->handleDonationOnceQrPayment($approvedPayload);
+        }
+
+        if ($this->isSelladoQrExternalReference($externalReference)) {
+            return $this->handleTripPayment($approvedPayload);
+        }
+
+        if (app(SelladoPaymentApplier::class)->tripIdFromExternalReference($externalReference) !== null) {
+            return $this->handleTripPayment($approvedPayload);
+        }
+
+        return response()->json(['status' => 'success']);
+    }
+
+    /**
+     * @param  array<string, mixed>  $mpPayment
+     */
+    protected function handleDonationOnceQrPayment(array $mpPayment)
+    {
+        $externalReference = $mpPayment['external_reference'] ?? '';
+        try {
+            $handled = $this->platformDonationService->handleQrOnceOrder($externalReference, $mpPayment);
+        } catch (\Throwable $e) {
+            Log::error('Failed to handle donation QR payment', [
+                'payment_id' => $mpPayment['id'] ?? null,
+                'message' => $e->getMessage(),
+            ]);
+
+            return response()->json(['error' => 'Failed to process platform donation'], 500);
+        }
+
+        if (! $handled) {
+            return response()->json(['error' => 'Invalid external reference'], 400);
+        }
+
+        return response()->json(['status' => 'success']);
+    }
+
     protected function getMercadoPagoPayment($paymentId)
     {
         try {
@@ -306,16 +514,48 @@ class MercadoPagoWebhookController extends Controller
                 return null;
             }
 
+            $content = $payment->getResponse()?->getContent();
+            $decoded = is_array($content) ? $content : json_decode((string) $content, true);
+
+            if (is_array($decoded) && isset($decoded['id'])) {
+                $metadata = $decoded['metadata'] ?? null;
+
+                return [
+                    'id' => $decoded['id'],
+                    'status' => $decoded['status'] ?? 'pending',
+                    'status_detail' => $decoded['status_detail'] ?? null,
+                    'transaction_amount' => $decoded['transaction_amount'] ?? ($decoded['amount'] ?? 0),
+                    'amount' => $decoded['transaction_amount'] ?? ($decoded['amount'] ?? 0),
+                    'currency_id' => $decoded['currency_id'] ?? null,
+                    'payment_method_id' => $decoded['payment_method_id'] ?? null,
+                    'payment_type_id' => $decoded['payment_type_id'] ?? null,
+                    'external_reference' => $decoded['external_reference'] ?? '',
+                    'preapproval_id' => $decoded['preapproval_id'] ?? null,
+                    'metadata' => is_array($metadata) ? $metadata : null,
+                    'description' => $decoded['description'] ?? null,
+                    'point_of_interaction' => is_array($decoded['point_of_interaction'] ?? null)
+                        ? $decoded['point_of_interaction']
+                        : null,
+                    'date_created' => $decoded['date_created'] ?? null,
+                    'date_approved' => $decoded['date_approved'] ?? null,
+                    'date_last_updated' => $decoded['date_last_updated'] ?? null,
+                ];
+            }
+
             return [
                 'id' => $payment->id,
                 'status' => $payment->status,
                 'status_detail' => $payment->status_detail,
+                'transaction_amount' => $payment->transaction_amount,
                 'amount' => $payment->transaction_amount,
                 'currency_id' => $payment->currency_id,
                 'payment_method_id' => $payment->payment_method_id,
                 'payment_type_id' => $payment->payment_type_id,
                 'external_reference' => $payment->external_reference,
+                'preapproval_id' => null,
+                'metadata' => null,
                 'description' => $payment->description,
+                'point_of_interaction' => null,
                 'date_created' => $payment->date_created,
                 'date_approved' => $payment->date_approved,
                 'date_last_updated' => $payment->date_last_updated,
@@ -410,23 +650,20 @@ class MercadoPagoWebhookController extends Controller
 
     protected function handleTripPayment($mpPayment)
     {
-        // parse tripId from external reference
-        $externalReference = $mpPayment['external_reference'];
-        $decodedReference = $this->parseExternalReference($externalReference);
+        $applier = app(SelladoPaymentApplier::class);
+        $externalReference = $mpPayment['external_reference'] ?? '';
+        $tripId = $applier->tripIdFromExternalReference($externalReference);
 
-        if (! $decodedReference) {
+        if ($tripId === null) {
             Log::error('Failed to parse trip payment external reference', ['external_reference' => $externalReference]);
 
             return response()->json(['error' => 'Invalid external reference'], 400);
         }
 
-        $tripId = explode('Sellado de Viaje ID: ', $decodedReference)[1];
-
-        // get the trip for this payment
         $trip = Trip::where('id', $tripId)->first();
         if (! $trip) {
             Log::error('Trip not found', [
-                'payment_id' => $mpPayment['id'],
+                'payment_id' => $mpPayment['id'] ?? null,
                 'external_reference' => $externalReference,
                 'trip_id' => $tripId,
             ]);
@@ -434,20 +671,7 @@ class MercadoPagoWebhookController extends Controller
             return response()->json(['error' => 'Trip not found'], 404);
         }
 
-        // create the payment attempt in the database
-        $paymentAttempt = new PaymentAttempt;
-        $paymentAttempt->payment_id = $mpPayment['id'];
-        $paymentAttempt->payment_status = $this->mapMercadoPagoStatusToPaymentAttemptStatus($mpPayment['status']);
-        $paymentAttempt->payment_data = $mpPayment;
-        $paymentAttempt->trip_id = $trip->id;
-        $paymentAttempt->user_id = $trip->user_id;
-        $paymentAttempt->save();
-
-        // Update payment status
-        $newStatus = $this->updatePaymentStatus($paymentAttempt, $mpPayment);
-
-        // Update trip status based on payment status
-        $this->updateTripStatus($trip, $newStatus);
+        $applier->record($trip, $mpPayment);
 
         return response()->json(['status' => 'success']);
     }
@@ -545,21 +769,12 @@ class MercadoPagoWebhookController extends Controller
             return response()->json(['status' => 'success']);
         }
 
-        if (! $this->isManualValidationExternalReference($externalReference)) {
-            return response()->json(['status' => 'success']);
-        }
-
         $paymentId = null;
         if (! empty($payments) && isset($payments[0]['id'])) {
             $paymentId = $payments[0]['id'];
         }
 
-        return $this->handleManualValidationPayment([
-            'id' => $paymentId,
-            'status' => 'approved',
-            'status_detail' => $orderStatusDetail,
-            'external_reference' => $externalReference,
-        ]);
+        return $this->routeAccreditedQrCompatiblePayment($externalReference, $paymentId, $orderStatusDetail);
     }
 
     /**
@@ -609,10 +824,6 @@ class MercadoPagoWebhookController extends Controller
         }
 
         $externalReference = $merchantOrder['external_reference'] ?? '';
-        if (! $this->isManualValidationExternalReference($externalReference)) {
-            return response()->json(['status' => 'success']);
-        }
-
         $paymentId = null;
         $payments = $merchantOrder['payments'] ?? [];
         if (is_array($payments)) {
@@ -627,12 +838,7 @@ class MercadoPagoWebhookController extends Controller
             }
         }
 
-        return $this->handleManualValidationPayment([
-            'id' => $paymentId,
-            'status' => 'approved',
-            'status_detail' => 'accredited',
-            'external_reference' => $externalReference,
-        ]);
+        return $this->routeAccreditedQrCompatiblePayment($externalReference, $paymentId, 'accredited');
     }
 
     /**
@@ -742,5 +948,125 @@ class MercadoPagoWebhookController extends Controller
         ];
 
         return $statusMap[$mpStatus] ?? 'pending';
+    }
+
+    protected function handlePlatformDonationPayment(array $mpPayment)
+    {
+        try {
+            $this->platformDonationService->handlePlatformPayment($mpPayment);
+        } catch (\Throwable $e) {
+            Log::error('Failed to handle platform donation payment', [
+                'payment_id' => $mpPayment['id'] ?? null,
+                'message' => $e->getMessage(),
+            ]);
+
+            return response()->json(['error' => 'Failed to process platform donation'], 500);
+        }
+
+        return response()->json(['status' => 'success']);
+    }
+
+    protected function handleSubscriptionPreapprovalWebhook(Request $request)
+    {
+        if (! $this->verifyMercadoPagoRequest($request)) {
+            Log::error('Invalid MercadoPago subscription_preapproval webhook request');
+
+            return response()->json(['error' => 'Invalid request'], 400);
+        }
+
+        $preapprovalId = $this->webhookResourceId($request);
+        if (! $preapprovalId) {
+            return response()->json(['error' => 'No preapproval ID'], 400);
+        }
+
+        $preapproval = $this->mercadoPagoService->getPreapproval((string) $preapprovalId);
+        if (! $preapproval) {
+            return response()->json(['error' => 'Could not fetch preapproval'], 500);
+        }
+
+        $this->platformDonationService->handleSubscriptionPreapproval($preapproval);
+
+        return response()->json(['status' => 'success']);
+    }
+
+    protected function handleSubscriptionAuthorizedPaymentWebhook(Request $request)
+    {
+        if (! $this->verifyMercadoPagoRequest($request)) {
+            Log::error('Invalid MercadoPago subscription_authorized_payment webhook request');
+
+            return response()->json(['error' => 'Invalid request'], 400);
+        }
+
+        $invoiceId = $this->webhookResourceId($request);
+        if (! $invoiceId) {
+            return response()->json(['error' => 'No authorized payment ID'], 400);
+        }
+
+        $invoice = $this->mercadoPagoService->getAuthorizedPayment((string) $invoiceId);
+        if (! $invoice) {
+            return response()->json(['error' => 'Could not fetch authorized payment'], 500);
+        }
+
+        $chargePayload = $this->platformDonationService->mapAuthorizedPaymentInvoiceToChargePayload($invoice);
+        if ($chargePayload === null) {
+            Log::info('MercadoPago authorized payment without nested payment yet', [
+                'invoice_id' => $invoiceId,
+                'preapproval_id' => $invoice['preapproval_id'] ?? null,
+            ]);
+
+            ReconcileClubSubscriptionInvoiceJob::dispatch((string) $invoiceId);
+
+            return response()->json(['status' => 'success']);
+        }
+
+        $this->platformDonationService->handleSubscriptionAuthorizedPayment($chargePayload);
+
+        return response()->json(['status' => 'success']);
+    }
+
+    /**
+     * @param  array<string, mixed>  $mpPayment
+     */
+    protected function resolveClubPreapprovalIdFromPayment(array $mpPayment): ?string
+    {
+        $preapprovalId = $mpPayment['preapproval_id'] ?? null;
+        if (! $preapprovalId && is_array($mpPayment['metadata'] ?? null)) {
+            $preapprovalId = $mpPayment['metadata']['preapproval_id'] ?? null;
+        }
+
+        return $preapprovalId ? (string) $preapprovalId : null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $mpPayment
+     */
+    protected function looksLikeClubSubscriptionPayment(array $mpPayment): bool
+    {
+        $interactionType = $this->pointOfInteractionType($mpPayment);
+        if ($interactionType === 'SUBSCRIPTIONS') {
+            return true;
+        }
+
+        $description = $mpPayment['description'] ?? '';
+        if (is_string($description) && PlatformDonationMercadoPagoLabel::isRecurringDescription($description)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * @param  array<string, mixed>  $mpPayment
+     */
+    protected function pointOfInteractionType(array $mpPayment): ?string
+    {
+        $poi = $mpPayment['point_of_interaction'] ?? null;
+        if (! is_array($poi)) {
+            return null;
+        }
+
+        $type = $poi['type'] ?? null;
+
+        return is_string($type) ? $type : null;
     }
 }

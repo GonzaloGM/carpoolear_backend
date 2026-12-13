@@ -5,6 +5,7 @@ namespace Tests\Feature\Http;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use STS\Http\Middleware\UserAdmin;
+use STS\Models\ManualIdentityValidation;
 use STS\Models\MercadoPagoRejectedValidation;
 use STS\Models\SupportTicket;
 use STS\Models\User;
@@ -60,6 +61,56 @@ class AdminMercadoPagoRejectedValidationControllerIntegrationTest extends TestCa
         $this->assertSame('dni_mismatch', $first['reject_reason']);
         $this->assertArrayHasKey('review_status', $first);
         $this->assertArrayHasKey('created_at', $first);
+    }
+
+    public function test_index_filters_by_user_name_email_dni_and_rejection_id(): void
+    {
+        $admin = $this->admin();
+        $match = User::factory()->create([
+            'name' => 'Ana Mercado Pago',
+            'email' => 'ana.mp.search@example.com',
+            'nro_doc' => '30999888',
+        ]);
+        $other = User::factory()->create(['name' => 'Otro Usuario']);
+
+        $hit = MercadoPagoRejectedValidation::create([
+            'user_id' => $match->id,
+            'reject_reason' => 'dni_mismatch',
+            'mp_payload' => ['k' => 'hit'],
+        ]);
+        MercadoPagoRejectedValidation::create([
+            'user_id' => $other->id,
+            'reject_reason' => 'name_mismatch',
+            'mp_payload' => ['k' => 'miss'],
+        ]);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $byName = $this->getJson('api/admin/mercado-pago-rejected-validations?q='.urlencode('Mercado Pago'))
+            ->assertOk();
+        $this->assertCount(1, $byName->json('data'));
+        $this->assertSame($hit->id, (int) $byName->json('data.0.id'));
+
+        $byEmail = $this->getJson('api/admin/mercado-pago-rejected-validations?q=ana.mp.search@example.com')
+            ->assertOk();
+        $this->assertCount(1, $byEmail->json('data'));
+
+        $byDoc = $this->getJson('api/admin/mercado-pago-rejected-validations?q=30999888')
+            ->assertOk();
+        $this->assertCount(1, $byDoc->json('data'));
+
+        $byRejectionId = $this->getJson('api/admin/mercado-pago-rejected-validations?q='.$hit->id)
+            ->assertOk();
+        $byRejectionRows = collect($byRejectionId->json('data'));
+        $this->assertCount(
+            1,
+            $byRejectionRows->filter(fn (array $row): bool => (int) ($row['id'] ?? 0) === $hit->id)
+        );
+
+        $this->getJson('api/admin/mercado-pago-rejected-validations?q=sin-coincidencias-xyz')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
     }
 
     public function test_index_paginates_with_default_hundred_per_page(): void
@@ -129,6 +180,37 @@ class AdminMercadoPagoRejectedValidationControllerIntegrationTest extends TestCa
         $this->assertTrue((bool) $user->identity_validated);
         $this->assertSame('manual', (string) $user->identity_validation_type);
         $this->assertNotNull($user->identity_validated_at);
+    }
+
+    public function test_review_approve_closes_open_manual_identity_validations_for_user(): void
+    {
+        $admin = $this->admin();
+        $user = User::factory()->create([
+            'identity_validated' => false,
+        ]);
+
+        $openManual = ManualIdentityValidation::create([
+            'user_id' => $user->id,
+            'paid' => true,
+            'paid_at' => now(),
+            'submitted_at' => now(),
+            'review_status' => ManualIdentityValidation::REVIEW_STATUS_PENDING,
+        ]);
+
+        $row = MercadoPagoRejectedValidation::create([
+            'user_id' => $user->id,
+            'reject_reason' => 'dni_mismatch',
+            'mp_payload' => ['sub' => 'mp-2'],
+        ]);
+
+        $this->actingAs($admin, 'api');
+        $this->withoutMiddleware(UserAdmin::class);
+
+        $this->postJson('api/admin/mercado-pago-rejected-validations/'.$row->id.'/review', [
+            'action' => 'approve',
+        ])->assertOk();
+
+        $this->assertSame(ManualIdentityValidation::REVIEW_STATUS_CLOSED, $openManual->fresh()->review_status);
     }
 
     public function test_index_maps_identity_validated_true_when_user_is_validated(): void

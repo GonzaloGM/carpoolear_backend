@@ -51,6 +51,7 @@ class TripTransformer extends TransformerAbstract
             'total_seats' => $trip->total_seats,
             'friendship_type_id' => $trip->friendship_type_id,
             'distance' => $trip->distance,
+            'selected_route_index' => (int) ($trip->selected_route_index ?? 0),
             'estimated_time' => $trip->estimated_time,
             'seat_price_cents' => $trip->seat_price_cents,
             'recommended_trip_price_cents' => $trip->recommended_trip_price_cents,
@@ -62,19 +63,23 @@ class TripTransformer extends TransformerAbstract
             'seats_available' => $trip->seats_available,
             'points' => $trip->points,
             'ratings' => $trip->ratings,
+            'created_at' => $trip->created_at ? $trip->created_at->toDateTimeString() : null,
             'updated_at' => $trip->updated_at->toDateTimeString(),
             'allow_kids' => $trip->allow_kids,
             'allow_animals' => $trip->allow_animals,
             'allow_smoking' => $trip->allow_smoking,
             'rear_max_two_passengers' => $trip->rear_max_two_passengers,
+            'autoaccept_friends_requests' => $trip->autoaccept_friends_requests,
             'payment_id' => $trip->payment_id,
             'needs_sellado' => $trip->needs_sellado,
+            'sellado_complimentary' => $trip->sellado_empty_trip_credit_applied_at !== null,
+            'sellado_empty_trip_credit_redeemed' => $trip->sellado_empty_trip_credit_redeemed_at !== null,
             'existing' => (bool) $trip->getAttribute('existing'),
         ];
 
-        // Flag for frontend: show faded (e.g. 80% opacity) and "Falta pagar Sellado" when sellado is unpaid
+        // Flag for frontend: show faded (e.g. 80% opacity) and "Falta pagar 1L para Carpoolear" when unpaid
         $data['sellado_pending'] = ($trip->needs_sellado && $trip->state !== Trip::STATE_READY) ? true : false;
-        $data['sellado_pending_label'] = $data['sellado_pending'] ? 'Falta pagar Sellado' : null;
+        $data['sellado_pending_label'] = $data['sellado_pending'] ? 'Falta pagar 1L para Carpoolear' : null;
 
         if ($trip->deleted_at) {
             $data['deleted_at'] = $trip->deleted_at->toDateTimeString();

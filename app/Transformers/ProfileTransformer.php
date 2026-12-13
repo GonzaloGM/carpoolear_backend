@@ -5,11 +5,13 @@ namespace STS\Transformers;
 use Carbon\Carbon;
 use League\Fractal\TransformerAbstract;
 use STS\Helpers\IdentityValidationHelper;
+use STS\Models\MercadoPagoRejectedValidation;
 use STS\Models\SupportTicket;
 use STS\Models\User;
 use STS\Repository\TripRepository;
 use STS\Repository\UserRepository;
 use STS\Services\AdminUserProfileCounts;
+use STS\Services\ClubCarpoolearMembershipService;
 use STS\Services\GeoService;
 use STS\Services\Logic\TripsManager;
 use STS\Services\Logic\UsersManager;
@@ -49,6 +51,8 @@ class ProfileTransformer extends TransformerAbstract
             ? $lastConnection->toDateTimeString()
             : '';
 
+        $clubMembership = app(ClubCarpoolearMembershipService::class);
+
         $data = [
             'id' => $user->id,
             'name' => $user->name,
@@ -75,6 +79,8 @@ class ProfileTransformer extends TransformerAbstract
             'do_not_alert_pending_rates' => intval($user->do_not_alert_pending_rates),
             'do_not_alert_pricing' => intval($user->do_not_alert_pricing),
             'monthly_donate' => intval($user->monthly_donate),
+            'club_carpoolear_active' => intval($clubMembership->isActiveMember($user)),
+            'club_carpoolear_public_member' => intval($clubMembership->shouldShowMembershipPublicly($user)),
             'unaswered_messages_limit' => intval($user->unaswered_messages_limit),
             'autoaccept_requests' => intval($user->autoaccept_requests),
             'driver_is_verified' => intval($user->driver_is_verified),
@@ -95,6 +101,8 @@ class ProfileTransformer extends TransformerAbstract
         ];
 
         if ($this->user && $user->id == $this->user->id) {
+            $data['show_club_carpoolear_membership'] = intval($user->show_club_carpoolear_membership);
+            $data['club_carpoolear_welcome_shown'] = intval($user->club_carpoolear_welcome_shown);
             // True when enforcement is active and this user must validate as a "new" user (created_at >= cutoff).
             $data['identity_validation_required_for_user'] = IdentityValidationHelper::isNewUserRequiringValidation($user);
             $data['validate_by_date'] = $user->validate_by_date ? $user->validate_by_date->format('Y-m-d') : null;
@@ -129,13 +137,11 @@ class ProfileTransformer extends TransformerAbstract
                 $user->identity_validation_rejected_at
             );
             $data['identity_validation_reject_reason'] = $user->identity_validation_reject_reason;
+            $data['mercado_pago_rejected_validation_id'] = $this->latestMercadoPagoRejectedValidationId($user);
             $data['validate_by_date'] = $user->validate_by_date
                 ? $user->validate_by_date->format('Y-m-d')
                 : null;
             $data['manual_identity_validations_count'] = $user->manualIdentityValidations()->count();
-        }
-        if ($this->user && $this->user->is_admin) {
-            // Admin-only moderation fields (not exposed to regular users to prevent client round-trips).
             $data['banned'] = intval($user->banned);
         }
 
@@ -179,5 +185,15 @@ class ProfileTransformer extends TransformerAbstract
     private function nullableDateTimeString(mixed $value): ?string
     {
         return $value instanceof Carbon ? $value->toDateTimeString() : null;
+    }
+
+    private function latestMercadoPagoRejectedValidationId(User $user): ?int
+    {
+        $id = MercadoPagoRejectedValidation::query()
+            ->where('user_id', $user->id)
+            ->orderByDesc('id')
+            ->value('id');
+
+        return $id !== null ? (int) $id : null;
     }
 }

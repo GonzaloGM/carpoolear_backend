@@ -17,6 +17,7 @@ use STS\Models\Rating;
 use STS\Models\User;
 use STS\Services\AdminActionLogger;
 use STS\Services\AnonymizationService;
+use STS\Services\ClubCarpoolearMembershipService;
 use STS\Services\IdentityVerificationOutcome;
 use STS\Services\Logic\DeviceManager;
 use STS\Services\Logic\UsersManager;
@@ -154,9 +155,22 @@ class UserController extends Controller
         }
 
         $changedKeys = $this->adminUpdateChangedKeys($user, $data);
+        $wasIdentityValidated = (bool) $user->identity_validated;
         $profile = $this->userLogic->update($user, $data, false, true);
         if (! $profile) {
             throw new ExceptionWithErrors('Could not update user.', $this->userLogic->getErrors());
+        }
+
+        if ((bool) $profile->identity_validated !== $wasIdentityValidated) {
+            app(IdentityVerificationOutcome::class)->emit([
+                'user_id' => $profile->id,
+                'method' => IdentityVerificationOutcome::METHOD_ADMIN,
+                'name' => IdentityVerificationOutcome::NAME_ADMIN_IDENTITY_EDITED,
+                'reason' => $profile->identity_validated ? IdentityVerificationOutcome::REASON_VALIDATED : IdentityVerificationOutcome::REASON_UNVALIDATED,
+                'related_type' => 'users',
+                'related_id' => $profile->id,
+                'metadata' => ['admin_id' => $me->id],
+            ]);
         }
 
         if ($changedKeys !== []) {
@@ -265,6 +279,9 @@ class UserController extends Controller
         $badges = $user->badges()
             ->where('visible', true)
             ->get();
+
+        $membership = app(ClubCarpoolearMembershipService::class);
+        $badges = $membership->filterVisibleBadges($user, $badges);
 
         return UserBadgeResource::collection($badges);
     }

@@ -5,16 +5,24 @@ namespace STS\Http\Controllers\Api\Admin;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use STS\Admin\AdminPermission;
 use STS\Http\Controllers\Concerns\StreamsSupportTicketAttachments;
 use STS\Http\Controllers\Controller;
+use STS\Http\ExceptionWithErrors;
 use STS\Models\AdminActionLog;
 use STS\Models\SupportTicket;
 use STS\Models\SupportTicketReply;
+use STS\Models\Trip;
+use STS\Models\User;
 use STS\Notifications\SupportTicketReplyNotification;
 use STS\Services\AdminActionLogger;
+use STS\Services\Logic\UsersManager;
 use STS\Services\SupportTicketService;
 use STS\Support\AdminPagination;
 use STS\Support\ImageAttachmentRules;
+use STS\Support\SupportTicketAttachmentRules;
+use STS\Support\SupportTicketAdminListSort;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -46,7 +54,7 @@ class SupportTicketController extends Controller
         return ['user:id,name', 'assignedTo:id,name'];
     }
 
-    public function __construct(private readonly SupportTicketService $supportTicketService) {}
+    public function __construct(private readonly SupportTicketService $supportTicketService, private readonly UsersManager $usersManager) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -55,7 +63,13 @@ class SupportTicketController extends Controller
         $perPage = AdminPagination::resolvePerPage($request->query('per_page'));
         $page = AdminPagination::resolvePage($request->query('page'));
 
-        $paginator = $query->orderByDesc('id')->paginate($perPage, ['*'], 'page', $page);
+        $query = SupportTicketAdminListSort::apply(
+            $query,
+            $request->query('sort'),
+            $request->query('direction')
+        );
+        $paginator = $query->paginate($perPage, ['*'], 'page', $page);
+        SupportTicketAdminListSort::decorateClubActive($paginator->items());
 
         return response()->json([
             'data' => $paginator->items(),
@@ -100,6 +114,10 @@ class SupportTicketController extends Controller
             $query->where('user_id', (int) $userId);
         }
 
+        if ($this->queryFlagIsTruthy($request->query('assigned_to_me'))) {
+            $query->where('assigned_to_user_id', auth()->id());
+        }
+
         return $query;
     }
 
@@ -118,12 +136,54 @@ class SupportTicketController extends Controller
             'type' => SupportTicket::typeValidationRule(),
             'subject' => 'required|string|min:3|max:160',
             'message_markdown' => 'required|string|min:1',
+            'trip_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('trips', 'id')->where('user_id', (int) $request->input('user_id')),
+            ],
+            'suspend_user' => 'sometimes|boolean',
+            'private_note' => 'sometimes|nullable|string|max:255',
         ]);
 
         $admin = auth()->user();
-        $ticket = DB::transaction(function () use ($validated, $admin) {
+        $tripId = isset($validated['trip_id']) ? (int) $validated['trip_id'] : null;
+        $existingTicketId = null;
+        $isExcessContribution = $validated['type'] === 'excess_contribution';
+        $suspendUser = $isExcessContribution && ! empty($validated['suspend_user']);
+        $privateNoteProvided = $isExcessContribution
+            && array_key_exists('private_note', $validated)
+            && $validated['private_note'] !== null
+            && trim((string) $validated['private_note']) !== '';
+        $userSuspended = false;
+        $privateNoteUpdated = false;
+
+        if ($suspendUser && ! $admin->hasAdminPermission(AdminPermission::UsersSuspend)) {
+            abort(403);
+        }
+
+        $targetUser = User::query()->findOrFail((int) $validated['user_id']);
+        $previousPrivateNote = (string) ($targetUser->private_note ?? '');
+        $userPatch = [];
+        if ($suspendUser) {
+            $userPatch['banned'] = 1;
+        }
+        if ($privateNoteProvided) {
+            $userPatch['private_note'] = trim((string) $validated['private_note']);
+        }
+
+        $ticket = DB::transaction(function () use ($validated, $admin, $tripId, &$existingTicketId, $userPatch, $previousPrivateNote, $targetUser, &$userSuspended, &$privateNoteUpdated) {
+            if ($tripId !== null && $validated['type'] === 'excess_contribution') {
+                // Lock the trip row so concurrent requests cannot both create its excess ticket.
+                Trip::query()->whereKey($tripId)->lockForUpdate()->first();
+                $existingTicketId = SupportTicket::excessContributionTicketIdForTrip($tripId);
+                if ($existingTicketId !== null) {
+                    return null;
+                }
+            }
+
             $ticket = SupportTicket::create([
                 'user_id' => (int) $validated['user_id'],
+                'trip_id' => $tripId,
                 'type' => $validated['type'],
                 'subject' => $validated['subject'],
                 'status' => self::ADMIN_CREATED_TICKET_STATUS,
@@ -134,6 +194,28 @@ class SupportTicketController extends Controller
                 'updated_by' => $admin->id,
                 'last_reply_at' => now(),
             ]);
+
+            if ($userPatch !== []) {
+                $updatedUser = $this->usersManager->update($targetUser, $userPatch, false, true);
+                if (! $updatedUser) {
+                    throw new ExceptionWithErrors('Could not update user.', $this->usersManager->getErrors());
+                }
+                $logDetails = [
+                    'keys' => array_keys($userPatch),
+                    'ticket_id' => $ticket->id,
+                ];
+                if (isset($userPatch['private_note']) && $previousPrivateNote !== $userPatch['private_note']) {
+                    $logDetails['previous_private_note'] = $previousPrivateNote;
+                }
+                AdminActionLogger::log(
+                    $admin,
+                    AdminActionLog::ACTION_USER_UPDATE,
+                    (int) $targetUser->id,
+                    $logDetails
+                );
+                $userSuspended = isset($userPatch['banned']);
+                $privateNoteUpdated = isset($userPatch['private_note']);
+            }
 
             SupportTicketReply::create([
                 'ticket_id' => $ticket->id,
@@ -146,6 +228,13 @@ class SupportTicketController extends Controller
             return $ticket->fresh();
         });
 
+        if ($ticket === null) {
+            return response()->json([
+                'error' => 'This trip already has an excess contribution ticket.',
+                'existing_ticket_id' => $existingTicketId,
+            ], 409);
+        }
+
         $this->logTicketMutation($admin, $ticket, 'create');
 
         $notification = new SupportTicketReplyNotification;
@@ -157,14 +246,20 @@ class SupportTicketController extends Controller
             report($e);
         }
 
-        return response()->json(['data' => $ticket]);
+        $response = ['data' => $ticket];
+        if ($validated['type'] === 'excess_contribution') {
+            $response['user_suspended'] = $userSuspended;
+            $response['private_note_updated'] = $privateNoteUpdated;
+        }
+
+        return response()->json($response);
     }
 
     public function reply(int $id, Request $request): JsonResponse
     {
         $validated = $request->validate([
             'message_markdown' => 'required|string|min:1',
-            'attachments' => 'nullable|array|max:3',
+            'attachments' => SupportTicketAttachmentRules::attachmentsArrayRule(),
             'attachments.*' => ImageAttachmentRules::FILE,
         ]);
 

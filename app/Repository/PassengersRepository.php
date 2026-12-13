@@ -3,6 +3,7 @@
 namespace STS\Repository;
 
 use Carbon\Carbon;
+use STS\Helpers\SelladoEmptyTripCredit;
 use STS\Models\Passenger;
 use STS\Models\Trip;
 
@@ -99,6 +100,10 @@ class PassengersRepository
             'passenger_type' => Passenger::TYPE_PASAJERO,
         ];
 
+        if (! empty($data['message_id'])) {
+            $newRequestData['message_id'] = $data['message_id'];
+        }
+
         $newRequest = Passenger::create($newRequestData);
 
         return $newRequest;
@@ -130,6 +135,13 @@ class PassengersRepository
                 $passenger->{$key} = $value;
             }
             $passenger->save();
+
+            if ((int) $newState === Passenger::STATE_ACCEPTED) {
+                $ownerId = (int) Trip::query()->whereKey($tripId)->value('user_id');
+                if ($ownerId > 0) {
+                    SelladoEmptyTripCredit::redeemUnusedCredits($ownerId);
+                }
+            }
 
             return $passenger;
         } else {

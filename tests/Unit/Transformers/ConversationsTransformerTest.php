@@ -42,6 +42,7 @@ class ConversationsTransformerTest extends TestCase
 
         $this->assertSame($conversation->id, $payload['id']);
         $this->assertSame(Conversation::TYPE_PRIVATE_CONVERSATION, $payload['type']);
+        $this->assertFalse($payload['history_pruned']);
         $this->assertSame('Other User', $payload['title']);
         $this->assertSame('/image/profile/other.png', $payload['image']);
         $this->assertSame('2026-04-29 10:00:00', $payload['other_user_identity_validated_at']);
@@ -50,6 +51,21 @@ class ConversationsTransformerTest extends TestCase
         $this->assertSame('Latest text', $payload['last_message']['text']);
         $this->assertCount(2, $payload['users']);
         $this->assertSame($viewer->id, $payload['users'][0]['id']);
+    }
+
+    public function test_transform_reports_when_conversation_history_was_pruned(): void
+    {
+        $viewer = User::factory()->create();
+        $conversation = Conversation::query()->create([
+            'type' => Conversation::TYPE_PRIVATE_CONVERSATION,
+            'title' => 'Private chat',
+            'messages_purged_at' => Carbon::parse('2026-04-30 12:00:00'),
+        ]);
+        $conversation->users()->attach($viewer->id, ['read' => false]);
+
+        $payload = (new ConversationsTransformer($viewer))->transform($conversation->fresh());
+
+        $this->assertTrue($payload['history_pruned']);
     }
 
     public function test_transform_uses_unknown_user_fallback_when_private_peer_is_missing(): void
@@ -212,6 +228,43 @@ class ConversationsTransformerTest extends TestCase
         $this->assertSame('Trip room title', $payload['title']);
         $this->assertSame('', $payload['image']);
         $this->assertNull($payload['other_user_identity_validated_at']);
+    }
+
+    public function test_transform_exposes_closed_state_fields(): void
+    {
+        config(['carpoolear.module_coordinate_by_message' => false]);
+
+        $viewer = User::factory()->create();
+        $trip = Trip::factory()->create(['trip_date' => Carbon::parse('2026-06-10 14:30:00')]);
+        $conversation = Conversation::query()->create([
+            'type' => Conversation::TYPE_TRIP_CONVERSATION,
+            'trip_id' => $trip->id,
+            'closed_at' => Carbon::parse('2026-06-12 10:00:00'),
+        ]);
+        $conversation->users()->attach($viewer->id, ['read' => true]);
+
+        $payload = (new ConversationsTransformer($viewer))->transform($conversation->fresh());
+
+        $this->assertTrue($payload['closed']);
+        $this->assertSame('2026-06-12 10:00:00', $payload['closed_at']);
+    }
+
+    public function test_transform_exposes_open_state_fields_when_not_closed(): void
+    {
+        config(['carpoolear.module_coordinate_by_message' => false]);
+
+        $viewer = User::factory()->create();
+        $trip = Trip::factory()->create(['trip_date' => Carbon::parse('2026-06-10 14:30:00')]);
+        $conversation = Conversation::query()->create([
+            'type' => Conversation::TYPE_TRIP_CONVERSATION,
+            'trip_id' => $trip->id,
+        ]);
+        $conversation->users()->attach($viewer->id, ['read' => true]);
+
+        $payload = (new ConversationsTransformer($viewer))->transform($conversation->fresh());
+
+        $this->assertFalse($payload['closed']);
+        $this->assertNull($payload['closed_at']);
     }
 
     public function test_transform_users_include_positive_and_negative_ratings(): void

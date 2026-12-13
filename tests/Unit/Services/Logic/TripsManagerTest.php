@@ -1156,6 +1156,39 @@ class TripsManagerTest extends TestCase
         $this->assertFalse($this->manager()->userCanSeeTrip($stranger, $trip));
     }
 
+    public function test_admin_can_see_unpaid_sellado_trip_by_direct_id(): void
+    {
+        $driver = User::factory()->create();
+        $admin = User::factory()->create(['is_admin' => true]);
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_AWAITING_PAYMENT,
+        ]);
+
+        $this->assertTrue($this->manager()->userCanSeeTrip($admin, $trip));
+        $shown = $this->manager()->show($admin, $trip->id);
+        $this->assertNotNull($shown);
+        $this->assertTrue($shown->is($trip));
+    }
+
+    public function test_show_hides_unpaid_sellado_trip_from_non_admin_stranger(): void
+    {
+        $driver = User::factory()->create();
+        $stranger = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_AWAITING_PAYMENT,
+        ]);
+
+        $manager = $this->manager();
+        $this->assertNull($manager->show($stranger, $trip->id));
+        $this->assertSame('trip_not_foound', $manager->getErrors()['error']);
+    }
+
     public function test_user_can_see_public_trip_when_passing_trip_id_integer(): void
     {
         $driver = User::factory()->create();
@@ -1168,6 +1201,78 @@ class TripsManagerTest extends TestCase
         ]);
 
         $this->assertTrue($this->manager()->userCanSeeTrip($stranger, $trip->id));
+    }
+
+    public function test_owner_can_see_own_trip_when_driver_is_hidden_from_public(): void
+    {
+        $driver = User::factory()->create(['active' => false]);
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => false,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $this->assertTrue($this->manager()->userCanSeeTrip($driver, $trip));
+    }
+
+    public function test_user_cannot_see_public_trip_from_anonymized_driver(): void
+    {
+        $driver = User::factory()->create(['active' => false]);
+        $stranger = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => false,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $this->assertFalse($this->manager()->userCanSeeTrip($stranger, $trip));
+    }
+
+    public function test_user_cannot_see_public_trip_from_banned_driver(): void
+    {
+        $driver = User::factory()->create(['banned' => true]);
+        $stranger = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => false,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $this->assertFalse($this->manager()->userCanSeeTrip($stranger, $trip));
+    }
+
+    public function test_admin_can_see_public_trip_from_anonymized_driver(): void
+    {
+        $driver = User::factory()->create(['active' => false]);
+        $admin = User::factory()->create(['is_admin' => true]);
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => false,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $this->assertTrue($this->manager()->userCanSeeTrip($admin, $trip));
+        $this->assertNotNull($this->manager()->show($admin, $trip->id));
+    }
+
+    public function test_show_hides_public_trip_from_anonymized_driver(): void
+    {
+        $driver = User::factory()->create(['active' => false]);
+        $stranger = User::factory()->create();
+        $trip = Trip::factory()->create([
+            'user_id' => $driver->id,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'needs_sellado' => false,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $manager = $this->manager();
+        $this->assertNull($manager->show($stranger, $trip->id));
+        $this->assertSame('trip_not_foound', $manager->getErrors()['error']);
     }
 
     public function test_delete_sets_tripowner_error_for_non_owner(): void

@@ -9,9 +9,12 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Mockery;
 use STS\Events\Trip\Create as CreateEvent;
+use STS\Helpers\SelladoEmptyTripCredit;
+use STS\Jobs\CheckTripContributionWithLlm;
 use STS\Models\NodeGeo;
 use STS\Models\Passenger;
 use STS\Models\PaymentAttempt;
@@ -20,6 +23,7 @@ use STS\Models\RouteCache;
 use STS\Models\Trip;
 use STS\Models\TripVisibility;
 use STS\Models\User;
+use STS\Repository\PassengersRepository;
 use STS\Repository\TripRepository;
 use STS\Services\GeoService;
 use STS\Services\MapboxDirectionsRouteService;
@@ -697,6 +701,121 @@ class TripRepositoryTest extends TestCase
         Http::assertSent(function (\Illuminate\Http\Client\Request $request) use ($expectedCoords): bool {
             return str_contains($request->url(), '/route/v1/driving/'.$expectedCoords.'?overview=false&alternatives=true&steps=true');
         });
+        $this->assertCount(1, $result['data']['route_options']);
+    }
+
+    public function test_get_trip_info_returns_route_options_for_multiple_osrm_routes(): void
+    {
+        Config::set('carpoolear.trip_route_cache_bypass', true);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Config::set('carpoolear.module_max_price_fuel_price', 1300);
+        Config::set('carpoolear.module_max_price_kilometer_by_liter', 10);
+        Config::set('carpoolear.module_max_price_price_variance_tolls', 0);
+        Config::set('carpoolear.module_max_price_price_variance_max_extra', 15);
+
+        $points = [
+            ['lat' => -37.11, 'lng' => -56.85],
+            ['lat' => -38.0, 'lng' => -57.55],
+        ];
+
+        Http::fake([
+            '*' => Http::response([
+                'code' => 'Ok',
+                'routes' => [
+                    ['distance' => 100000.0, 'duration' => 3600.0],
+                    ['distance' => 120000.0, 'duration' => 4200.0],
+                ],
+            ], 200),
+        ]);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(false);
+        $geoService->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+        $mapboxService->shouldReceive('isEnabled')->andReturn(false);
+
+        $repo = new TripRepository($geoService, $mercadoPagoService, $mapboxService);
+
+        $result = $repo->getTripInfo($points, 1);
+
+        $this->assertTrue($result['status']);
+        $this->assertCount(2, $result['data']['route_options']);
+        $this->assertSame(120000.0, (float) $result['data']['distance']);
+        $this->assertSame(4200.0, (float) $result['data']['duration']);
+        $this->assertSame(1, $result['data']['route_options'][1]['route_index']);
+    }
+
+    public function test_get_trip_info_applies_route_index_on_cache_hit_without_new_http(): void
+    {
+        Config::set('carpoolear.trip_route_cache_bypass', false);
+
+        $points = [
+            ['lat' => -37.11, 'lng' => -56.85],
+            ['lat' => -38.0, 'lng' => -57.55],
+        ];
+        $hashedPoints = hash('sha256', json_encode($points));
+        $routeData = [
+            'status' => true,
+            'data' => [
+                'distance' => 100000.0,
+                'duration' => 3600.0,
+                'co2' => 15000.0,
+                'route_needs_payment' => false,
+                'recommended_trip_price_cents' => 100,
+                'maximum_trip_price_cents' => 200,
+                'pricing_breakdown' => null,
+                'route_options' => [
+                    [
+                        'route_index' => 0,
+                        'distance' => 100000.0,
+                        'duration' => 3600.0,
+                        'co2' => 15000.0,
+                        'route_needs_payment' => false,
+                        'recommended_trip_price_cents' => 100,
+                        'maximum_trip_price_cents' => 200,
+                        'pricing_breakdown' => null,
+                    ],
+                    [
+                        'route_index' => 1,
+                        'distance' => 120000.0,
+                        'duration' => 4200.0,
+                        'co2' => 18000.0,
+                        'route_needs_payment' => false,
+                        'recommended_trip_price_cents' => 110,
+                        'maximum_trip_price_cents' => 220,
+                        'pricing_breakdown' => null,
+                    ],
+                ],
+            ],
+            'message' => 'Route found',
+        ];
+
+        \DB::table('route_cache')->insert([
+            'points' => json_encode($points),
+            'route_data' => json_encode($routeData),
+            'expires_at' => now()->addDay(),
+            'hashed_points' => $hashedPoints,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        Http::fake(function () {
+            $this->fail('OSRM should not be called on cache hit when selecting route index');
+        });
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        $repo = new TripRepository($geoService, $mercadoPagoService, $mapboxService);
+
+        $result = $repo->getTripInfo($points, 1);
+
+        $this->assertSame(120000.0, (float) $result['data']['distance']);
+        $this->assertSame(110, $result['data']['recommended_trip_price_cents']);
     }
 
     public function test_get_trip_info_uses_mapbox_fallback_when_osrm_has_no_route(): void
@@ -883,6 +1002,135 @@ class TripRepositoryTest extends TestCase
         $this->assertSame(5, $info['free_trips_amount']);
         $this->assertSame(10, $info['trips_created_by_user_amount']);
         $this->assertTrue($info['user_over_free_limit']);
+    }
+
+    public function test_sellado_viaje_flags_complimentary_after_empty_paid_trip(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+
+        $user = User::factory()->create();
+        Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_READY,
+            'trip_date' => Carbon::now()->subDay(),
+        ]);
+
+        $info = $this->repo()->selladoViaje($user);
+
+        $this->assertTrue($info['has_complimentary_sellado']);
+    }
+
+    public function test_sellado_viaje_does_not_flag_complimentary_without_empty_paid_trip(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+
+        $user = User::factory()->create();
+        Trip::factory()->create(['user_id' => $user->id]);
+
+        $info = $this->repo()->selladoViaje($user);
+
+        $this->assertFalse($info['has_complimentary_sellado']);
+    }
+
+    public function test_sellado_viaje_flags_club_member_exempt_for_active_members(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+
+        $member = User::factory()->create(['monthly_donate' => true]);
+        $nonMember = User::factory()->create(['monthly_donate' => false]);
+
+        $this->assertTrue($this->repo()->selladoViaje($member)['club_member_exempt']);
+        $this->assertFalse($this->repo()->selladoViaje($nonMember)['club_member_exempt']);
+    }
+
+    public function test_build_trip_info_metrics_omits_sellado_for_club_member(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+        Config::set('carpoolear.module_max_price_fuel_price', 1000);
+        Config::set('carpoolear.module_max_price_kilometer_by_liter', 10);
+        Config::set('carpoolear.module_max_price_price_variance_max_extra', 15);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+        $geoService->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+
+        $repo = new TripRepository(
+            $geoService,
+            Mockery::mock(MercadoPagoService::class),
+            Mockery::mock(MapboxDirectionsRouteService::class)
+        );
+
+        $member = User::factory()->create(['monthly_donate' => true]);
+        $points = [
+            ['lat' => -34.6, 'lng' => -58.4],
+            ['lat' => -32.9, 'lng' => -60.7],
+        ];
+
+        $method = new \ReflectionMethod(TripRepository::class, 'buildTripInfoMetricsForRoute');
+        $method->setAccessible(true);
+        $metrics = $method->invoke($repo, 100000.0, 3600.0, $points, $member);
+
+        $this->assertFalse($metrics['pricing_breakdown']['includes_sellado']);
+        $this->assertSame(0, $metrics['pricing_breakdown']['sellado_cents']);
+    }
+
+    public function test_sellado_viaje_counts_canceled_driver_trips_only_when_they_had_passengers(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+
+        $user = User::factory()->create();
+        $rider = User::factory()->create();
+
+        $emptyCanceled = Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+        ]);
+        $emptyCanceled->delete();
+
+        $canceledWithPassenger = Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+        ]);
+        Passenger::factory()->aceptado()->create([
+            'trip_id' => $canceledWithPassenger->id,
+            'user_id' => $rider->id,
+        ]);
+        $canceledWithPassenger->delete();
+
+        Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => true,
+        ])->delete();
+
+        $info = $this->repo()->selladoViaje($user);
+
+        $this->assertSame(1, $info['trips_created_by_user_amount']);
+        $this->assertFalse($info['user_over_free_limit']);
+    }
+
+    public function test_sellado_viaje_does_not_count_passenger_trips_toward_free_limit(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+
+        $user = User::factory()->create();
+        Trip::factory()->count(2)->create([
+            'user_id' => $user->id,
+            'is_passenger' => true,
+        ]);
+
+        $info = $this->repo()->selladoViaje($user);
+
+        $this->assertSame(0, $info['trips_created_by_user_amount']);
+        $this->assertFalse($info['user_over_free_limit']);
     }
 
     public function test_get_recent_trips_filters_by_created_at_window(): void
@@ -3024,6 +3272,196 @@ class TripRepositoryTest extends TestCase
         $this->assertSame(650, (int) $trip->recommended_trip_price_cents);
     }
 
+    public function test_create_does_not_charge_un_litro_on_the_last_free_trip(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')->never();
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        Trip::factory()->create(['user_id' => $user->id]);
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $this->assertNull($trip->payment_url ?? null);
+        $trip->refresh();
+        $this->assertNotSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
+        $this->assertNull($trip->payment_id);
+        $this->assertFalse((bool) $trip->needs_sellado);
+    }
+
+    public function test_create_charges_un_litro_after_the_free_trip_quota_is_used(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')
+            ->once()
+            ->andReturn((object) [
+                'id' => 'pref_after_quota',
+                'init_point' => 'https://pay.test/pref_after_quota',
+            ]);
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        Trip::factory()->count(2)->create(['user_id' => $user->id]);
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $this->assertSame('https://pay.test/pref_after_quota', $trip->payment_url);
+        $trip->refresh();
+        $this->assertSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
+        $this->assertTrue((bool) $trip->needs_sellado);
+    }
+
+    public function test_create_does_not_charge_un_litro_for_active_club_member_over_quota(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')->never();
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create(['monthly_donate' => true]);
+        Trip::factory()->count(2)->create(['user_id' => $user->id]);
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $this->assertNull($trip->payment_url ?? null);
+        $trip->refresh();
+        $this->assertNotSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
+        $this->assertNull($trip->payment_id);
+        $this->assertFalse((bool) $trip->needs_sellado);
+    }
+
     public function test_create_sets_awaiting_payment_and_preference_when_route_requires_sellado(): void
     {
         // Mutation intent: keep route payment requirement pipeline and awaiting-payment state transition.
@@ -3094,6 +3532,370 @@ class TripRepositoryTest extends TestCase
         $this->assertSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
         $this->assertSame('pref_123', $trip->payment_id);
         $this->assertTrue((bool) $trip->needs_sellado);
+    }
+
+    public function test_create_counts_canceled_driver_trip_with_passengers_toward_sellado_threshold(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')
+            ->once()
+            ->andReturn((object) [
+                'id' => 'pref_canceled_with_pax',
+                'init_point' => 'https://pay.test/pref_canceled_with_pax',
+            ]);
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        $rider = User::factory()->create();
+        Trip::factory()->create(['user_id' => $user->id]);
+        $prior = Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+        ]);
+        Passenger::factory()->aceptado()->create([
+            'trip_id' => $prior->id,
+            'user_id' => $rider->id,
+        ]);
+        $prior->delete();
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $trip->refresh();
+        $this->assertSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
+        $this->assertTrue((bool) $trip->needs_sellado);
+        $this->assertSame('pref_canceled_with_pax', $trip->payment_id);
+    }
+
+    public function test_create_skips_sellado_charge_when_user_has_empty_trip_credit(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 1);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')->never();
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        $emptyPaidTrip = Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_READY,
+            'trip_date' => Carbon::now()->subDay(),
+        ]);
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $this->assertNull($trip->payment_url ?? null);
+        $trip->refresh();
+        $this->assertNotSame(Trip::STATE_AWAITING_PAYMENT, $trip->state);
+        $this->assertNull($trip->payment_id);
+        $this->assertFalse((bool) $trip->needs_sellado);
+        $this->assertNotNull($trip->sellado_empty_trip_credit_applied_at);
+        $this->assertFalse(SelladoEmptyTripCredit::userHasUnusedCredit($user->id));
+        $this->assertNotNull($emptyPaidTrip->fresh()->sellado_empty_trip_credit_redeemed_at);
+        $this->assertFalse($this->repo()->selladoViaje($user)['has_complimentary_sellado']);
+    }
+
+    public function test_create_does_not_redeem_empty_trip_credit_when_route_does_not_need_sellado(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 1);
+
+        $repo = $this->makeTripRepoPartialForCreate([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ], false);
+
+        $user = User::factory()->create();
+        $emptyPaidTrip = Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_READY,
+            'trip_date' => Carbon::now()->subDay(),
+        ]);
+
+        $trip = $repo->create([
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ]);
+
+        $trip->refresh();
+        $this->assertNull($trip->sellado_empty_trip_credit_applied_at);
+        $this->assertNull($emptyPaidTrip->fresh()->sellado_empty_trip_credit_redeemed_at);
+        $this->assertTrue(SelladoEmptyTripCredit::userHasUnusedCredit($user->id));
+    }
+
+    public function test_create_charges_sellado_on_the_next_trip_after_empty_trip_credit_is_used(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 1);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')
+            ->once()
+            ->andReturn((object) [
+                'id' => 'pref_after_credit',
+                'init_point' => 'https://pay.test/pref_after_credit',
+            ]);
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_READY,
+            'trip_date' => Carbon::now()->subDay(),
+        ]);
+
+        $createPayload = [
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ];
+
+        $first = $repo->create($createPayload);
+        $second = $repo->create($createPayload);
+
+        $this->assertNull($first->payment_url ?? null);
+        $this->assertSame('https://pay.test/pref_after_credit', $second->payment_url);
+        $second->refresh();
+        $this->assertSame(Trip::STATE_AWAITING_PAYMENT, $second->state);
+        $this->assertTrue((bool) $second->needs_sellado);
+        $this->assertFalse(SelladoEmptyTripCredit::userHasUnusedCredit($user->id));
+    }
+
+    public function test_create_charges_sellado_after_a_passenger_is_accepted_on_a_complimentary_trip(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 1);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')
+            ->once()
+            ->andReturn((object) [
+                'id' => 'pref_after_passenger',
+                'init_point' => 'https://pay.test/pref_after_passenger',
+            ]);
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 1000,
+                'recommended_trip_price_cents' => 700,
+            ],
+        ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $user = User::factory()->create();
+        Trip::factory()->create([
+            'user_id' => $user->id,
+            'is_passenger' => false,
+            'needs_sellado' => true,
+            'state' => Trip::STATE_READY,
+            'trip_date' => Carbon::now()->subDay(),
+        ]);
+
+        $createPayload = [
+            'user_id' => $user->id,
+            'is_passenger' => 0,
+            'from_town' => 'A',
+            'to_town' => 'B',
+            'trip_date' => Carbon::now()->addHour(),
+            'total_seats' => 1,
+            'friendship_type_id' => Trip::PRIVACY_PUBLIC,
+            'estimated_time' => '01:00',
+            'distance' => 10,
+            'co2' => 1,
+            'description' => 'test',
+            'mail_send' => false,
+            'seat_price_cents' => 900,
+            'points' => [
+                ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 501, 'ciudad' => 'Origen']],
+                ['lat' => -34.5, 'lng' => -58.3, 'json_address' => ['id' => 502, 'ciudad' => 'Destino']],
+            ],
+        ];
+
+        $complimentary = $repo->create($createPayload);
+        $this->assertNull($complimentary->payment_url ?? null);
+
+        $passenger = User::factory()->create();
+        Passenger::factory()->create([
+            'trip_id' => $complimentary->id,
+            'user_id' => $passenger->id,
+            'request_state' => Passenger::STATE_PENDING,
+            'passenger_type' => Passenger::TYPE_PASAJERO,
+        ]);
+        (new PassengersRepository)->acceptRequest(
+            $complimentary->id,
+            $passenger->id,
+            $user,
+            []
+        );
+
+        $charged = $repo->create($createPayload);
+        $this->assertSame('https://pay.test/pref_after_passenger', $charged->payment_url);
+        $charged->refresh();
+        $this->assertSame(Trip::STATE_AWAITING_PAYMENT, $charged->state);
+        $this->assertTrue((bool) $charged->needs_sellado);
     }
 
     public function test_create_creates_and_syncs_routes_from_points_json_address_ids(): void
@@ -3381,6 +4183,7 @@ class TripRepositoryTest extends TestCase
         $repo->shouldReceive('getTripInfo')->andReturn(['status' => false]);
 
         $user = User::factory()->create();
+        Trip::factory()->create(['user_id' => $user->id]);
         $trip = Trip::factory()->create([
             'user_id' => $user->id,
             'state' => Trip::STATE_READY,
@@ -3682,6 +4485,56 @@ class TripRepositoryTest extends TestCase
         $this->assertSame([[-34.55, -58.35], [-34.54, -58.34]], $newPointsForSellado);
     }
 
+    public function test_update_does_not_charge_sellado_for_active_club_member_on_non_paid_to_paid_transition(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_trips_threshold', 2);
+        Config::set('carpoolear.module_trip_creation_payment_amount_cents', 1800);
+        Config::set('carpoolear.module_max_price_enabled', false);
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->twice()->andReturn(false, true);
+
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mercadoPagoService->shouldReceive('createPaymentPreferenceForSellado')->never();
+
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+        $repo->shouldReceive('getTripInfo')->andReturn(['status' => false]);
+
+        $user = User::factory()->create(['monthly_donate' => true]);
+        $trip = Trip::factory()->create([
+            'user_id' => $user->id,
+            'state' => Trip::STATE_READY,
+            'payment_id' => null,
+            'needs_sellado' => false,
+        ]);
+        Trip::factory()->count(2)->create(['user_id' => $user->id]);
+
+        $repo->addPoints($trip, [
+            ['lat' => -34.60, 'lng' => -58.40, 'json_address' => ['id' => 1001, 'ciudad' => 'OldA']],
+            ['lat' => -34.59, 'lng' => -58.39, 'json_address' => ['id' => 1002, 'ciudad' => 'OldB']],
+        ]);
+
+        $updated = $repo->update($trip, [
+            'points' => [
+                ['lat' => -34.50, 'lng' => -58.30, 'json_address' => ['id' => 1003, 'ciudad' => 'NewA']],
+                ['lat' => -34.49, 'lng' => -58.29, 'json_address' => ['id' => 1004, 'ciudad' => 'NewB']],
+            ],
+        ]);
+
+        $updated->refresh();
+        $this->assertNotSame(Trip::STATE_AWAITING_PAYMENT, $updated->state);
+        $this->assertNull($updated->payment_id);
+        $this->assertFalse((bool) $updated->needs_sellado);
+    }
+
     public function test_update_triggers_new_sellado_payment_on_non_paid_to_paid_transition(): void
     {
         // Mutation intent: preserve strict gate condition for non-paid->paid transition and threshold boundary.
@@ -3715,7 +4568,7 @@ class TripRepositoryTest extends TestCase
             'payment_id' => 'existing_pref',
             'needs_sellado' => false,
         ]);
-        Trip::factory()->create(['user_id' => $user->id]); // count == threshold boundary (2)
+        Trip::factory()->count(2)->create(['user_id' => $user->id]);
 
         $repo->addPoints($trip, [
             ['lat' => -34.60, 'lng' => -58.40, 'json_address' => ['id' => 1001, 'ciudad' => 'OldA']],
@@ -3777,7 +4630,7 @@ class TripRepositoryTest extends TestCase
             'payment_id' => null,
             'needs_sellado' => false,
         ]);
-        Trip::factory()->create(['user_id' => $user->id]);
+        Trip::factory()->count(2)->create(['user_id' => $user->id]);
 
         $repo->addPoints($trip, [
             ['lat' => -34.60, 'lng' => -58.40, 'json_address' => ['id' => 1201, 'ciudad' => 'OldA']],
@@ -4292,8 +5145,11 @@ class TripRepositoryTest extends TestCase
         $response = $this->invokeStoreTripInfoSuccess($repo, $points, $hashedPoints, $distanceM, 90.0, 'osrm');
 
         $this->assertSame(150.0, (float) $response['data']['co2']);
-        $this->assertSame(11050, (int) $response['data']['recommended_trip_price_cents']);
-        $this->assertSame(12700, (int) $response['data']['maximum_trip_price_cents']);
+        $this->assertFalse($response['data']['route_needs_payment']);
+        $this->assertFalse($response['data']['pricing_breakdown']['includes_sellado']);
+        $this->assertSame(0, (int) $response['data']['pricing_breakdown']['sellado_cents']);
+        $this->assertSame(11000, (int) $response['data']['recommended_trip_price_cents']);
+        $this->assertSame(12650, (int) $response['data']['maximum_trip_price_cents']);
     }
 
     public function test_routing_service_unavailable_response_returns_translated_error_payload(): void
@@ -4441,15 +5297,12 @@ class TripRepositoryTest extends TestCase
         $this->assertTrue($all->contains($allowsKids->id));
     }
 
-    public function test_create_sets_potential_excess_contribution_flag_from_description(): void
+    /**
+     * @return array<string, mixed>
+     */
+    private function createTripPayload(User $user, array $overrides = []): array
     {
-        Config::set('carpoolear.module_max_price_enabled', false);
-        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
-
-        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
-        $user = User::factory()->create();
-
-        $trip = $repo->create([
+        return array_merge([
             'user_id' => $user->id,
             'is_passenger' => 0,
             'from_town' => 'A',
@@ -4466,32 +5319,261 @@ class TripRepositoryTest extends TestCase
             'points' => [
                 ['lat' => -34.6, 'lng' => -58.4, 'json_address' => ['id' => 9001, 'ciudad' => 'Origen']],
             ],
-        ]);
-
-        $trip->refresh();
-        $this->assertTrue($trip->has_potential_excess_contribution);
-        $this->assertSame(2400000, (int) $trip->description_potential_seat_price_cents);
+        ], $overrides);
     }
 
-    public function test_update_recomputes_potential_excess_contribution_flag(): void
+    public function test_create_dispatches_llm_contribution_check_for_the_saved_trip(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
+        $trip = $repo->create($this->createTripPayload(User::factory()->create()));
+
+        $this->assertNotNull($trip->id);
+        Queue::assertPushed(
+            CheckTripContributionWithLlm::class,
+            fn (CheckTripContributionWithLlm $job) => $job->tripId === $trip->id
+        );
+    }
+
+    public function test_create_no_longer_runs_the_description_amount_heuristic(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
+        $trip = $repo->create($this->createTripPayload(User::factory()->create()));
+
+        $trip->refresh();
+        $this->assertFalse($trip->has_potential_excess_contribution);
+        $this->assertNull($trip->description_potential_seat_price_cents);
+        $this->assertNull($trip->exceso_contribucion_status);
+    }
+
+    public function test_create_skips_llm_contribution_check_without_description(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
+        $repo->create($this->createTripPayload(User::factory()->create(), ['description' => '  ']));
+
+        Queue::assertNotPushed(CheckTripContributionWithLlm::class);
+    }
+
+    public function test_create_succeeds_even_when_the_llm_contribution_check_fails(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Config::set('queue.default', 'sync');
+        Config::set('services.openrouter.api_key', 'test-openrouter-key');
+        Config::set('services.openrouter.base_url', 'https://openrouter.test/api/v1');
+        Http::fake(['openrouter.test/*' => Http::response('upstream down', 503)]);
+
+        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
+        $trip = $repo->create($this->createTripPayload(User::factory()->create()));
+
+        $this->assertTrue($trip->exists);
+        $this->assertNotNull(Trip::find($trip->id));
+        Http::assertSentCount(1);
+    }
+
+    public function test_update_dispatches_llm_contribution_check_when_description_changes(): void
     {
         Config::set('carpoolear.module_trip_creation_payment_enabled', false);
         Config::set('carpoolear.module_max_price_enabled', false);
+        Queue::fake();
 
         $trip = Trip::factory()->create([
             'seat_price_cents' => 1500000,
-            'description' => 'La contribución es de $24000 por persona',
+            'description' => 'Contribución $15000',
             'has_potential_excess_contribution' => false,
             'description_potential_seat_price_cents' => null,
         ]);
 
         $updated = $this->repo()->update($trip, [
-            'description' => 'Contribución $15000',
+            'description' => 'La contribución es de $24000 por persona',
             'seat_price_cents' => 1500000,
         ]);
 
+        Queue::assertPushed(
+            CheckTripContributionWithLlm::class,
+            fn (CheckTripContributionWithLlm $job) => $job->tripId === $trip->id
+        );
         $updated->refresh();
         $this->assertFalse($updated->has_potential_excess_contribution);
         $this->assertNull($updated->description_potential_seat_price_cents);
+    }
+
+    public function test_update_dispatches_llm_contribution_check_when_seat_price_changes(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Queue::fake();
+
+        $trip = Trip::factory()->create([
+            'seat_price_cents' => 1500000,
+            'description' => 'Contribución $15000',
+        ]);
+
+        $this->repo()->update($trip, ['seat_price_cents' => 1000000]);
+
+        Queue::assertPushed(CheckTripContributionWithLlm::class, 1);
+    }
+
+    public function test_update_skips_llm_contribution_check_when_description_and_price_are_unchanged(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Config::set('carpoolear.module_max_price_enabled', false);
+        Queue::fake();
+
+        $trip = Trip::factory()->create([
+            'seat_price_cents' => 1500000,
+            'description' => 'Contribución $15000',
+        ]);
+
+        $this->repo()->update($trip, [
+            'description' => 'Contribución $15000',
+            'seat_price_cents' => 1500000,
+            'total_seats' => 2,
+        ]);
+
+        Queue::assertNotPushed(CheckTripContributionWithLlm::class);
+    }
+
+    public function test_create_passes_selected_route_index_to_get_trip_info(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $geoService = Mockery::mock(GeoService::class);
+        $geoService->shouldReceive('getPaidRegions')->andReturn([]);
+        $geoService->shouldReceive('doStopsRequireSellado')->andReturn(false);
+        $geoService->shouldReceive('hasExactlyOneStopInCostaAtlanticaZone')->andReturn(false);
+        $mercadoPagoService = Mockery::mock(MercadoPagoService::class);
+        $mapboxService = Mockery::mock(MapboxDirectionsRouteService::class);
+
+        /** @var TripRepository $repo */
+        $repo = Mockery::mock(
+            TripRepository::class,
+            [$geoService, $mercadoPagoService, $mapboxService]
+        )->makePartial();
+
+        $user = User::factory()->create();
+        $repo->shouldReceive('getTripInfo')
+            ->once()
+            ->with(
+                Mockery::type('array'),
+                1,
+                Mockery::on(fn ($owner) => $owner instanceof User && (int) $owner->id === (int) $user->id)
+            )
+            ->andReturn([
+                'status' => true,
+                'data' => [
+                    'maximum_trip_price_cents' => 220,
+                    'recommended_trip_price_cents' => 110,
+                ],
+            ]);
+        $repo->shouldReceive('addPoints')->andReturnNull();
+        $repo->shouldReceive('generateTripPath')->andReturnNull();
+        $repo->shouldReceive('generateTripFriendVisibility')->andReturnNull();
+
+        $trip = $repo->create($this->createTripPayload($user, [
+            'selected_route_index' => 1,
+            'distance' => 120000,
+        ]));
+
+        $this->assertSame(1, (int) $trip->fresh()->selected_route_index);
+        $this->assertSame(220, (int) $trip->fresh()->maximum_trip_price_cents);
+    }
+
+    public function test_create_stores_maximum_trip_price_cents_from_trip_info(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 10000000,
+                'recommended_trip_price_cents' => 8000000,
+            ],
+        ], false);
+        $trip = $repo->create($this->createTripPayload(User::factory()->create(), [
+            'seat_price_cents' => 1500000,
+        ]));
+
+        $this->assertSame(10000000, $trip->fresh()->maximum_trip_price_cents);
+    }
+
+    public function test_create_leaves_maximum_trip_price_cents_null_without_trip_info(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate(['status' => false], false);
+        $trip = $repo->create($this->createTripPayload(User::factory()->create()));
+
+        $this->assertNull($trip->fresh()->maximum_trip_price_cents);
+    }
+
+    public function test_update_with_points_refreshes_maximum_and_rechecks_the_description(): void
+    {
+        Config::set('carpoolear.module_max_price_enabled', true);
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Queue::fake();
+
+        $repo = $this->makeTripRepoPartialForCreate([
+            'status' => true,
+            'data' => [
+                'maximum_trip_price_cents' => 10000000,
+                'recommended_trip_price_cents' => 8000000,
+            ],
+        ], false);
+        $trip = Trip::factory()->create([
+            'seat_price_cents' => 1500000,
+            'description' => 'Contribución $18000',
+            'maximum_trip_price_cents' => 5000000,
+            'state' => Trip::STATE_READY,
+        ]);
+
+        $repo->update($trip, [
+            'seat_price_cents' => 1500000,
+            'points' => [
+                ['lat' => -34.61, 'lng' => -58.41, 'json_address' => ['id' => 9101, 'ciudad' => 'C']],
+                ['lat' => -31.42, 'lng' => -64.18, 'json_address' => ['id' => 9102, 'ciudad' => 'D']],
+            ],
+        ]);
+
+        $this->assertSame(10000000, $trip->fresh()->maximum_trip_price_cents);
+        Queue::assertPushed(
+            CheckTripContributionWithLlm::class,
+            fn (CheckTripContributionWithLlm $job) => $job->tripId === $trip->id
+        );
+    }
+
+    public function test_update_rechecks_the_description_when_rear_seat_comfort_changes_the_seat_maximum(): void
+    {
+        Config::set('carpoolear.module_trip_creation_payment_enabled', false);
+        Config::set('carpoolear.module_max_price_enabled', true);
+        Queue::fake();
+
+        $trip = Trip::factory()->create([
+            'seat_price_cents' => 1500000,
+            'description' => 'Contribución $22000',
+            'maximum_trip_price_cents' => 10000000,
+            'rear_max_two_passengers' => false,
+        ]);
+
+        $this->repo()->update($trip, ['rear_max_two_passengers' => true]);
+
+        Queue::assertPushed(CheckTripContributionWithLlm::class, 1);
     }
 }

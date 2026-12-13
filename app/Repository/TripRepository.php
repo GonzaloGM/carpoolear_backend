@@ -4,12 +4,14 @@ namespace STS\Repository;
 
 use Carbon\Carbon;
 use DB;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Schema;
 use STS\Helpers\OngoingTripHelper;
-use STS\Helpers\TripDescriptionContributionHelper;
+use STS\Helpers\SelladoEmptyTripCredit;
+use STS\Helpers\SelladoTripCount;
 use STS\Helpers\TripPriceHelper;
 use STS\Helpers\TripPricingBreakdown;
+use STS\Jobs\CheckTripContributionWithLlm;
 use STS\Models\NodeGeo;
 use STS\Models\Passenger;
 use STS\Models\PaymentAttempt;
@@ -18,9 +20,11 @@ use STS\Models\RouteCache;
 use STS\Models\Trip;
 use STS\Models\TripPoint;
 use STS\Models\User;
+use STS\Services\ClubCarpoolearMembershipService;
 use STS\Services\GeoService;
 use STS\Services\MapboxDirectionsRouteService;
 use STS\Services\MercadoPagoService;
+use STS\Services\Sellado\SelladoChargePolicy;
 
 class TripRepository
 {
@@ -98,29 +102,17 @@ class TripRepository
         unset($data['points']);
 
         // Get trip info for price calculations and route data
-        $tripInfo = $this->getTripInfo($points);
+        $selectedRouteIndex = (int) ($data['selected_route_index'] ?? 0);
+        $owner = isset($data['user_id']) ? User::query()->find($data['user_id']) : null;
+        $tripInfo = $this->getTripInfo($points, $selectedRouteIndex, $owner);
 
-        // Calculate maximum allowed price if seat_price_cents is provided
-        if (isset($data['seat_price_cents']) && config('carpoolear.module_max_price_enabled')) {
-            $rearMaxTwoPassengers = $data['rear_max_two_passengers'] ?? false;
-            if ($tripInfo['status'] && isset($tripInfo['data']['maximum_trip_price_cents'])) {
-                $maximum_seat_price_cents = TripPriceHelper::seatPriceCentsFromTripPriceCents(
-                    (int) $tripInfo['data']['maximum_trip_price_cents'],
-                    $rearMaxTwoPassengers
-                );
-                if ($data['seat_price_cents'] > $maximum_seat_price_cents) {
-                    $data['seat_price_cents'] = $maximum_seat_price_cents;
-                }
-            }
-        }
+        $this->warnIfClientDistanceMismatch($data, $tripInfo, $selectedRouteIndex);
+
+        $data = $this->capSeatPriceAtMaximum($data, $tripInfo, $data['rear_max_two_passengers'] ?? false);
 
         $trip = Trip::create($data);
 
-        // Save recommended trip price if available from trip info
-        if ($tripInfo['status'] && isset($tripInfo['data']['recommended_trip_price_cents'])) {
-            $trip->recommended_trip_price_cents = $tripInfo['data']['recommended_trip_price_cents'];
-            $trip->save();
-        }
+        $this->storeTripInfoPrices($trip, $tripInfo);
 
         $this->addPoints($trip, $points);
 
@@ -129,21 +121,7 @@ class TripRepository
         $allPointsToCheck = array_map(fn ($p) => [$p['lat'], $p['lng']], $points);
         $routeNeedsPayment = $this->geoService->doStopsRequireSellado($allPointsToCheck);
 
-        $tripsCreatedByUser = Trip::where('user_id', $trip->user_id)->count();
-        // if route is paid, and user should pay, create payment
-        if (config('carpoolear.module_trip_creation_payment_enabled') && $routeNeedsPayment && $tripsCreatedByUser >= config('carpoolear.module_trip_creation_payment_trips_threshold')) {
-            $trip->state = Trip::STATE_AWAITING_PAYMENT;
-
-            // Create MercadoPago payment preference
-            $preference = $this->mercadoPagoService->createPaymentPreferenceForSellado($trip, config('carpoolear.module_trip_creation_payment_amount_cents'));
-            $trip->payment_id = $preference->id;
-            $trip->needs_sellado = true;
-
-            $trip->save();
-
-            // Return the preference URL to redirect the user
-            $trip->payment_url = $preference->init_point;
-        }
+        $this->maybeRequireSelladoPayment($trip, $routeNeedsPayment);
 
         // obtener ruta o crear
         $routeIds = [];
@@ -175,7 +153,9 @@ class TripRepository
 
         $this->generateTripFriendVisibility($trip);
 
-        $this->syncPotentialExcessContributionFlag($trip);
+        if (trim((string) $trip->description) !== '') {
+            $this->dispatchContributionCheck($trip);
+        }
 
         // TODO: check if trip.needs_payment (temp flag), and if total_trips_created > 2, we need to pay
         // for this trip (origin and destination in paid cities),
@@ -185,6 +165,11 @@ class TripRepository
 
     public function update($trip, array $data)
     {
+        $descriptionBefore = (string) $trip->description;
+        $seatPriceCentsBefore = (int) $trip->seat_price_cents;
+        $maximumTripPriceCentsBefore = $trip->maximum_trip_price_cents;
+        $rearMaxTwoPassengersBefore = (bool) $trip->rear_max_two_passengers;
+
         $points = null;
         if (isset($data['points'])) {
             $points = $data['points'];
@@ -205,30 +190,24 @@ class TripRepository
         // Get trip info for price calculations and route data if points are being updated
         $tripInfo = null;
         if ($points) {
-            $tripInfo = $this->getTripInfo($points);
+            $selectedRouteIndex = (int) ($data['selected_route_index'] ?? $trip->selected_route_index ?? 0);
+            $owner = User::query()->find($trip->user_id);
+            $tripInfo = $this->getTripInfo($points, $selectedRouteIndex, $owner);
 
-            // Calculate maximum allowed price if seat_price_cents is provided
-            if (isset($data['seat_price_cents']) && config('carpoolear.module_max_price_enabled')) {
-                $rearMaxTwoPassengers = $data['rear_max_two_passengers'] ?? $trip->rear_max_two_passengers;
-                if ($tripInfo['status'] && isset($tripInfo['data']['maximum_trip_price_cents'])) {
-                    $maximum_seat_price_cents = TripPriceHelper::seatPriceCentsFromTripPriceCents(
-                        (int) $tripInfo['data']['maximum_trip_price_cents'],
-                        $rearMaxTwoPassengers
-                    );
-                    if ($data['seat_price_cents'] > $maximum_seat_price_cents) {
-                        $data['seat_price_cents'] = $maximum_seat_price_cents;
-                    }
-                }
-            }
+            $this->warnIfClientDistanceMismatch($data, $tripInfo, $selectedRouteIndex);
+
+            $data = $this->capSeatPriceAtMaximum(
+                $data,
+                $tripInfo,
+                $data['rear_max_two_passengers'] ?? $trip->rear_max_two_passengers
+            );
         }
 
-        return DB::transaction(function () use ($trip, $data, $points, $tripInfo, $oldRouteNeedsPayment) {
+        $trip = DB::transaction(function () use ($trip, $data, $points, $tripInfo, $oldRouteNeedsPayment) {
             $trip->update($data);
 
-            // Save recommended trip price if available from trip info
-            if ($tripInfo && $tripInfo['status'] && isset($tripInfo['data']['recommended_trip_price_cents'])) {
-                $trip->recommended_trip_price_cents = $tripInfo['data']['recommended_trip_price_cents'];
-                $trip->save();
+            if ($tripInfo) {
+                $this->storeTripInfoPrices($trip, $tripInfo);
             }
 
             if ($points) {
@@ -236,17 +215,19 @@ class TripRepository
                 $this->addPoints($trip, $points);
                 $this->generateTripPath($trip);
 
-                // Check if the updated route needs payment (2+ stops in paid zones)
+                // Check if the updated route needs payment (stops in 2+ distinct paid polygons)
                 $allPointsToCheck = array_map(fn ($p) => [$p['lat'], $p['lng']], $points);
                 $routeNeedsPayment = $this->geoService->doStopsRequireSellado($allPointsToCheck);
 
-                $tripsCreatedByUser = Trip::where('user_id', $trip->user_id)->count();
+                $owner = User::query()->find($trip->user_id);
+                $shouldChargeSellado = $owner
+                    && $this->selladoChargePolicy()
+                        ->decide($owner, $routeNeedsPayment, (int) $trip->id)
+                        ->shouldCharge();
 
                 // Check if route changed from non-paid to paid route and trip wasn't already awaiting payment
-                if (config('carpoolear.module_trip_creation_payment_enabled') &&
-                    $routeNeedsPayment &&
+                if ($shouldChargeSellado &&
                     ! $oldRouteNeedsPayment &&
-                    $tripsCreatedByUser >= config('carpoolear.module_trip_creation_payment_trips_threshold') &&
                     $trip->state !== Trip::STATE_AWAITING_PAYMENT) {
 
                     // User already paid Sellado for this trip (check payment record, not just state + payment_id)
@@ -293,28 +274,87 @@ class TripRepository
                 }
             }
 
-            $this->syncPotentialExcessContributionFlag($trip);
-
             return $trip;
         });
-    }
 
-    private function syncPotentialExcessContributionFlag(Trip $trip): void
-    {
-        $stashedPaymentUrl = null;
-        $paymentUrlWasStashed = false;
-        if ($trip->isDirty('payment_url') && ! Schema::hasColumn($trip->getTable(), 'payment_url')) {
-            $stashedPaymentUrl = $trip->getAttribute('payment_url');
-            $trip->offsetUnset('payment_url');
-            $paymentUrlWasStashed = true;
+        if (
+            (string) $trip->description !== $descriptionBefore
+            || (int) $trip->seat_price_cents !== $seatPriceCentsBefore
+            || $trip->maximum_trip_price_cents !== $maximumTripPriceCentsBefore
+            || (bool) $trip->rear_max_two_passengers !== $rearMaxTwoPassengersBefore
+        ) {
+            $this->dispatchContributionCheck($trip);
         }
 
-        TripDescriptionContributionHelper::syncPotentialExcessContributionAttributes($trip);
-        $trip->save();
+        return $trip;
+    }
 
-        if ($paymentUrlWasStashed) {
-            $trip->setAttribute('payment_url', $stashedPaymentUrl);
-            $trip->syncOriginalAttribute('payment_url');
+    /**
+     * Cap seat_price_cents at the maximum allowed seat price from trip info
+     * (only when the max price module is enabled).
+     */
+    private function capSeatPriceAtMaximum(array $data, array $tripInfo, $rearMaxTwoPassengers): array
+    {
+        if (! isset($data['seat_price_cents']) || ! config('carpoolear.module_max_price_enabled')) {
+            return $data;
+        }
+
+        if (! $tripInfo['status'] || ! isset($tripInfo['data']['maximum_trip_price_cents'])) {
+            return $data;
+        }
+
+        $maximumSeatPriceCents = TripPriceHelper::seatPriceCentsFromTripPriceCents(
+            (int) $tripInfo['data']['maximum_trip_price_cents'],
+            $rearMaxTwoPassengers
+        );
+
+        if ($data['seat_price_cents'] > $maximumSeatPriceCents) {
+            $data['seat_price_cents'] = $maximumSeatPriceCents;
+        }
+
+        return $data;
+    }
+
+    /**
+     * Persist the recommended and maximum allowed trip prices from trip info.
+     * The maximum is what the queued LLM contribution check compares against.
+     */
+    private function storeTripInfoPrices(Trip $trip, array $tripInfo): void
+    {
+        if (! $tripInfo['status']) {
+            return;
+        }
+
+        $changed = false;
+
+        if (isset($tripInfo['data']['recommended_trip_price_cents'])) {
+            $trip->recommended_trip_price_cents = $tripInfo['data']['recommended_trip_price_cents'];
+            $changed = true;
+        }
+
+        if (isset($tripInfo['data']['maximum_trip_price_cents'])) {
+            $trip->maximum_trip_price_cents = (int) $tripInfo['data']['maximum_trip_price_cents'];
+            $changed = true;
+        }
+
+        if ($changed) {
+            $trip->save();
+        }
+    }
+
+    /**
+     * Queue the LLM review of the description (after the trip is saved and
+     * outside any transaction). It must never block or fail the save.
+     */
+    private function dispatchContributionCheck(Trip $trip): void
+    {
+        try {
+            Bus::dispatch(new CheckTripContributionWithLlm((int) $trip->id));
+        } catch (\Throwable $e) {
+            \Log::warning('Trip contribution LLM check could not be queued', [
+                'trip_id' => $trip->id,
+                'error' => $e->getMessage(),
+            ]);
         }
     }
 
@@ -500,7 +540,7 @@ class TripRepository
                     });
 
                     $trips->orderBy(DB::Raw("IF(ABS(DATEDIFF(DATE(trip_date), '".date_to_string($date_search)."' )) = 0, 0, 1)"));
-                    $trips->orderBy('trip_date');
+                    $this->applyClubCarpoolearDriverPriorityOrdering($trips);
                 }
             } elseif (isset($data['weekly_schedule'])) {
                 // Search by weekly schedule flag using bitwise AND operation
@@ -520,6 +560,14 @@ class TripRepository
         }
 
         $this->applyUnpaidSelladoVisibilityFilter($trips, $user);
+
+        // Hidden-driver visibility: authenticated admin only. Query param is_admin=true
+        // is legacy (withTrashed above), not a substitute for $user->is_admin.
+        if (! ($user && $user->is_admin)) {
+            $trips->whereHas('user', function ($q) {
+                $q->where('active', true)->where('banned', false);
+            });
+        }
 
         if ($user && ! $user->is_admin) {
             $trips->where(function ($q) use ($user) {
@@ -589,6 +637,10 @@ class TripRepository
             $this->excludeCarpooleadoTrips($trips);
         }
 
+        if (! (isset($data['date']) && ! isset($data['strict']) && empty($data['from_date']) && empty($data['to_date']))) {
+            $this->applyClubCarpoolearDriverPriorityOrdering($trips);
+        }
+
         $trips->with([
             'user',
             'user.accounts',
@@ -609,6 +661,15 @@ class TripRepository
         // $pagination = $trips->take(7)->get();
         // \Log::info(DB::getQueryLog());
         return $pagination;
+    }
+
+    private function applyClubCarpoolearDriverPriorityOrdering($trips): void
+    {
+        $trips->leftJoin('users as club_trip_drivers', 'trips.user_id', '=', 'club_trip_drivers.id');
+        $trips->select('trips.*');
+        $trips->orderByRaw("DATE_FORMAT(trips.trip_date, '%Y-%m-%d %H:00:00')");
+        $trips->orderByRaw('CASE WHEN COALESCE(club_trip_drivers.monthly_donate, 0) = 1 THEN 0 ELSE 1 END');
+        $trips->orderBy('trips.trip_date');
     }
 
     private function whereLocation($trips, $lat, $lng, $way, $distance = 1000.0)
@@ -746,7 +807,7 @@ class TripRepository
         return $distance * config('carpoolear.fuel_price') / 1000;
     }
 
-    public function getTripInfo($points)
+    public function getTripInfo($points, int $routeIndex = 0, ?User $user = null)
     {
         $hashedPoints = hash('sha256', json_encode($points));
         $cacheBypass = (bool) config('carpoolear.trip_route_cache_bypass', false);
@@ -761,7 +822,10 @@ class TripRepository
                 ->first();
 
             if ($cachedRoute) {
-                return $cachedRoute->route_data;
+                return $this->applySelladoPricingForUser(
+                    $this->applyRouteIndexToTripInfoResponse($cachedRoute->route_data, $routeIndex),
+                    $user
+                );
             }
         }
 
@@ -778,28 +842,32 @@ class TripRepository
 
         if ($osrmOutcome['status'] === 'route') {
             $payload = $osrmOutcome['payload'];
-            $route = $payload['routes'][0];
-            $distanceInMeters = $route['distance'];
-            $duration = $route['duration'];
 
-            return $this->storeTripInfoSuccess(
-                $points,
-                $hashedPoints,
-                (float) $distanceInMeters,
-                (float) $duration,
-                'osrm'
+            return $this->applySelladoPricingForUser(
+                $this->storeTripInfoSuccessFromOsrmRoutes(
+                    $points,
+                    $hashedPoints,
+                    $payload['routes'],
+                    $routeIndex
+                ),
+                $user
             );
         }
 
         if ($this->mapboxDirectionsRouteService->isEnabled()) {
             $mapboxMetrics = $this->mapboxDirectionsRouteService->drivingDistanceAndDuration($points);
             if ($mapboxMetrics !== null) {
-                return $this->storeTripInfoSuccess(
-                    $points,
-                    $hashedPoints,
-                    (float) $mapboxMetrics['distance'],
-                    (float) $mapboxMetrics['duration'],
-                    'mapbox_directions'
+                return $this->applySelladoPricingForUser(
+                    $this->storeTripInfoSuccessFromOsrmRoutes(
+                        $points,
+                        $hashedPoints,
+                        [[
+                            'distance' => (float) $mapboxMetrics['distance'],
+                            'duration' => (float) $mapboxMetrics['duration'],
+                        ]],
+                        0
+                    ),
+                    $user
                 );
             }
         }
@@ -906,22 +974,75 @@ class TripRepository
     }
 
     /**
+     * @param  array<int, array{distance?: mixed, duration?: mixed}>  $osrmRoutes
      * @return array{status: bool, data: array|null, message: string}
      */
-    private function storeTripInfoSuccess(
+    private function storeTripInfoSuccessFromOsrmRoutes(
         array $points,
         string $hashedPoints,
-        float $distanceInMeters,
-        float $duration,
-        string $provider
+        array $osrmRoutes,
+        int $selectedRouteIndex
     ): array {
-        $co2 = $distanceInMeters * 0.15;
+        $routeOptions = [];
+        foreach ($osrmRoutes as $index => $route) {
+            if (! is_array($route)) {
+                continue;
+            }
+            $distanceInMeters = (float) ($route['distance'] ?? 0);
+            $duration = (float) ($route['duration'] ?? 0);
+            $metrics = $this->buildTripInfoMetricsForRoute($distanceInMeters, $duration, $points);
+            $routeOptions[] = array_merge(['route_index' => $index], $metrics);
+        }
+
+        if ($routeOptions === []) {
+            return [
+                'status' => false,
+                'data' => null,
+                'message' => 'Route not found',
+            ];
+        }
+
+        $selectedIndex = $this->clampRouteIndex($selectedRouteIndex, count($routeOptions));
+        $selectedMetrics = $routeOptions[$selectedIndex];
+        unset($selectedMetrics['route_index']);
+
+        $data = array_merge($selectedMetrics, [
+            'route_options' => $routeOptions,
+        ]);
+
+        $response = [
+            'status' => true,
+            'data' => $data,
+            'message' => 'Route found',
+        ];
+
         $cacheBypass = (bool) config('carpoolear.trip_route_cache_bypass', false);
+        if (! $cacheBypass) {
+            $ttl = max(3600, (int) config('carpoolear.trip_route_cache_ttl_success_seconds', 31536000));
+            RouteCache::updateOrCreate(
+                ['hashed_points' => $hashedPoints],
+                [
+                    'points' => $points,
+                    'route_data' => $this->applyRouteIndexToTripInfoResponse($response, 0),
+                    'expires_at' => now()->addSeconds($ttl),
+                ]
+            );
+        }
+
+        return $this->applyRouteIndexToTripInfoResponse($response, $selectedRouteIndex);
+    }
+
+    /**
+     * @return array{distance: float, duration: float, co2: float, route_needs_payment: bool, recommended_trip_price_cents: int, maximum_trip_price_cents: int, pricing_breakdown: array}
+     */
+    private function buildTripInfoMetricsForRoute(float $distanceInMeters, float $duration, array $points, ?User $user = null): array
+    {
+        $co2 = $distanceInMeters * 0.15;
 
         $allPointsToCheck = array_map(fn ($p) => [$p['lat'], $p['lng']], $points);
         $routeNeedsPayment = $this->geoService->doStopsRequireSellado($allPointsToCheck);
 
-        $includesSellado = (bool) config('carpoolear.module_trip_creation_payment_enabled');
+        $includesSellado = $this->selladoChargePolicy()->includesSelladoInPricing($user, $routeNeedsPayment);
         $selladoViajePrice = $includesSellado
             ? (int) config('carpoolear.module_trip_creation_payment_amount_cents')
             : 0;
@@ -942,7 +1063,7 @@ class TripRepository
         $maximumTripPriceCents = (int) round($fuelAndTollsCents * (1 + $maxPriceVariancePercent / 100))
             + $pricingBreakdown['sellado_cents'];
 
-        $data = [
+        return [
             'distance' => $distanceInMeters,
             'duration' => $duration,
             'co2' => $co2,
@@ -951,27 +1072,60 @@ class TripRepository
             'maximum_trip_price_cents' => $maximumTripPriceCents,
             'pricing_breakdown' => $pricingBreakdown,
         ];
+    }
 
-        $response = [
-            'status' => true,
-            'data' => $data,
-            'message' => 'Route found',
-        ];
-
-        if (! $cacheBypass) {
-            $ttl = max(3600, (int) config('carpoolear.trip_route_cache_ttl_success_seconds', 31536000));
-            RouteCache::updateOrCreate(
-                ['hashed_points' => $hashedPoints],
-                [
-                    'points' => $points,
-                    'route_data' => $response,
-                    'expires_at' => now()->addSeconds($ttl),
-                ]
-            );
-
+    private function clampRouteIndex(int $routeIndex, int $routeCount): int
+    {
+        if ($routeCount <= 0) {
+            return 0;
         }
 
+        return max(0, min($routeIndex, $routeCount - 1));
+    }
+
+    /**
+     * @param  array{status?: bool, data?: array|null, message?: string}  $response
+     * @return array{status: bool, data: array|null, message: string}
+     */
+    private function applyRouteIndexToTripInfoResponse(array $response, int $routeIndex): array
+    {
+        if (! ($response['status'] ?? false) || ! is_array($response['data'] ?? null)) {
+            return $response;
+        }
+
+        $routeOptions = $response['data']['route_options'] ?? null;
+        if (! is_array($routeOptions) || $routeOptions === []) {
+            return $response;
+        }
+
+        $selectedIndex = $this->clampRouteIndex($routeIndex, count($routeOptions));
+        $selected = $routeOptions[$selectedIndex];
+        $metrics = $selected;
+        unset($metrics['route_index']);
+
+        $response['data'] = array_merge($metrics, [
+            'route_options' => $routeOptions,
+        ]);
+
         return $response;
+    }
+
+    /**
+     * @return array{status: bool, data: array|null, message: string}
+     */
+    private function storeTripInfoSuccess(
+        array $points,
+        string $hashedPoints,
+        float $distanceInMeters,
+        float $duration,
+        string $provider
+    ): array {
+        return $this->storeTripInfoSuccessFromOsrmRoutes(
+            $points,
+            $hashedPoints,
+            [['distance' => $distanceInMeters, 'duration' => $duration]],
+            0
+        );
     }
 
     /**
@@ -986,6 +1140,23 @@ class TripRepository
         return (float) config('carpoolear.module_max_price_price_variance_tolls', 0);
     }
 
+    private function warnIfClientDistanceMismatch(array $data, array $tripInfo, int $selectedRouteIndex): void
+    {
+        if (! ($tripInfo['status'] ?? false) || ! isset($data['distance'])) {
+            return;
+        }
+
+        $expectedDistance = (float) ($tripInfo['data']['distance'] ?? 0);
+        $clientDistance = (float) $data['distance'];
+        if (abs($clientDistance - $expectedDistance) > 500) {
+            \Log::warning('[trip_route|create_or_update] Client distance differs from selected route option', [
+                'selected_route_index' => $selectedRouteIndex,
+                'client_distance' => $clientDistance,
+                'expected_distance' => $expectedDistance,
+            ]);
+        }
+    }
+
     private function routingServiceUnavailableResponse(): array
     {
         return [
@@ -996,19 +1167,110 @@ class TripRepository
         ];
     }
 
+    private function selladoChargePolicy(): SelladoChargePolicy
+    {
+        return app(SelladoChargePolicy::class);
+    }
+
+    private function maybeRequireSelladoPayment(Trip $trip, bool $routeNeedsPayment): void
+    {
+        $owner = User::query()->find($trip->user_id);
+        if (! $owner) {
+            return;
+        }
+
+        $decision = $this->selladoChargePolicy()->decide($owner, $routeNeedsPayment, (int) $trip->id);
+
+        if ($decision->reason() === SelladoChargePolicy::REASON_COMPLIMENTARY_CREDIT) {
+            if (SelladoEmptyTripCredit::redeemOldestUnusedCredit((int) $trip->user_id)) {
+                $trip->sellado_empty_trip_credit_applied_at = Carbon::now();
+                $trip->save();
+            }
+
+            return;
+        }
+
+        if (! $decision->shouldCharge()) {
+            return;
+        }
+
+        $trip->state = Trip::STATE_AWAITING_PAYMENT;
+        $preference = $this->mercadoPagoService->createPaymentPreferenceForSellado(
+            $trip,
+            config('carpoolear.module_trip_creation_payment_amount_cents')
+        );
+        $trip->payment_id = $preference->id;
+        $trip->needs_sellado = true;
+        $trip->save();
+        $trip->payment_url = $preference->init_point;
+    }
+
     public function selladoViaje($user)
     {
         // if user has created enough free trips, they have to pay for the next one
-        $tripsCreatedByUser = Trip::where('user_id', $user->id)->count();
+        $tripsCreatedByUser = SelladoTripCount::forUser((int) $user->id);
         $freeTripsAmount = config('carpoolear.module_trip_creation_payment_trips_threshold');
         $userOverFreeLimit = $tripsCreatedByUser >= $freeTripsAmount;
+        $clubMemberExempt = app(ClubCarpoolearMembershipService::class)
+            ->isActiveMember($user);
 
         return [
             'trip_creation_payment_enabled' => config('carpoolear.module_trip_creation_payment_enabled'),
             'free_trips_amount' => $freeTripsAmount,
             'trips_created_by_user_amount' => $tripsCreatedByUser,
             'user_over_free_limit' => $userOverFreeLimit,
+            'has_complimentary_sellado' => SelladoEmptyTripCredit::userHasUnusedCredit($user->id),
+            'club_member_exempt' => $clubMemberExempt,
         ];
+    }
+
+    /**
+     * @param  array{status?: bool, data?: array|null, message?: string}  $response
+     * @return array{status: bool, data: array|null, message: string}|array
+     */
+    private function applySelladoPricingForUser(array $response, ?User $user): array
+    {
+        if (! $user || ! ($response['status'] ?? false) || ! is_array($response['data'] ?? null)) {
+            return $response;
+        }
+
+        $routeNeedsPayment = (bool) ($response['data']['route_needs_payment'] ?? false);
+        if ($this->selladoChargePolicy()->includesSelladoInPricing($user, $routeNeedsPayment)) {
+            return $response;
+        }
+
+        $response['data'] = $this->stripSelladoFromTripInfoMetrics($response['data']);
+        if (isset($response['data']['route_options']) && is_array($response['data']['route_options'])) {
+            $response['data']['route_options'] = array_map(
+                fn ($option) => is_array($option) ? $this->stripSelladoFromTripInfoMetrics($option) : $option,
+                $response['data']['route_options']
+            );
+        }
+
+        return $response;
+    }
+
+    private function stripSelladoFromTripInfoMetrics(array $metrics): array
+    {
+        $breakdown = $metrics['pricing_breakdown'] ?? null;
+        if (! is_array($breakdown) || empty($breakdown['includes_sellado'])) {
+            return $metrics;
+        }
+
+        $selladoCents = (int) ($breakdown['sellado_cents'] ?? 0);
+        $totalCents = (int) ($breakdown['total_cents'] ?? 0) - $selladoCents;
+        $breakdown['sellado_cents'] = 0;
+        $breakdown['includes_sellado'] = false;
+        $breakdown['total_cents'] = $totalCents;
+        if (isset($breakdown['occupants']) && $breakdown['occupants']) {
+            $breakdown['per_person_cents'] = (int) round($totalCents / $breakdown['occupants']);
+        }
+
+        $metrics['pricing_breakdown'] = $breakdown;
+        $metrics['recommended_trip_price_cents'] = $totalCents;
+        $metrics['maximum_trip_price_cents'] = (int) ($metrics['maximum_trip_price_cents'] ?? 0) - $selladoCents;
+
+        return $metrics;
     }
 
     public function getTripByTripPassenger($transaction_id)

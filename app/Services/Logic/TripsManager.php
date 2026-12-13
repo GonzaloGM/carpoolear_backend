@@ -45,6 +45,7 @@ class TripsManager extends BaseManager
                 'friendship_type_id' => 'required|integer|in:0,1,2',
                 'estimated_time' => 'required|string',
                 'distance' => 'required|numeric',
+                'selected_route_index' => 'nullable|integer|min:0|max:5',
                 'co2' => 'required|numeric',
                 'description' => 'string',
                 'return_trip_id' => 'exists:trips,id',
@@ -72,6 +73,7 @@ class TripsManager extends BaseManager
                 'friendship_type_id' => 'integer|in:0,1,2',
                 'estimated_time' => 'string',
                 'distance' => 'numeric',
+                'selected_route_index' => 'nullable|integer|min:0|max:5',
                 'co2' => 'numeric',
                 'return_trip_id' => 'exists:trips,id',
                 'parent_trip_id' => 'exists:trips,id',
@@ -416,11 +418,11 @@ class TripsManager extends BaseManager
                     $needsTripsCountRefresh = false;
                     $creditedAtValue = null;
                     $shouldSetCreditedAt = false;
-                    
+
                     if (isset($data['trip_date'])) {
                         $oldTripDate = $trip->trip_date;
-                        $newTripDate = is_string($data['trip_date']) 
-                            ? \Carbon\Carbon::parse($data['trip_date']) 
+                        $newTripDate = is_string($data['trip_date'])
+                            ? \Carbon\Carbon::parse($data['trip_date'])
                             : $data['trip_date'];
                         $now = \Carbon\Carbon::now();
 
@@ -534,12 +536,12 @@ class TripsManager extends BaseManager
         if ($trip) {
             if ($user->id == $trip->user->id || $user->is_admin) {
                 $driver = $trip->user;
-                
+
                 // Get accepted passengers before deleting
                 $acceptedPassengers = $trip->passenger()
                     ->where('request_state', Passenger::STATE_ACCEPTED)
                     ->get();
-                
+
                 event(new DeleteEvent($trip));
 
                 $deleted = $this->tripRepo->delete($trip);
@@ -548,7 +550,7 @@ class TripsManager extends BaseManager
                     if ($driver) {
                         $this->userManager->refreshTripsCount($driver->fresh());
                     }
-                    
+
                     // Refresh each accepted passenger's trips_count
                     foreach ($acceptedPassengers as $passenger) {
                         $passengerUser = $passenger->user;
@@ -662,9 +664,9 @@ class TripsManager extends BaseManager
         }
     }
 
-    public function getTripInfo($points)
+    public function getTripInfo($points, int $routeIndex = 0, $user = null)
     {
-        return $this->tripRepo->getTripInfo($points);
+        return $this->tripRepo->getTripInfo($points, $routeIndex, $user);
     }
 
     public function selladoViaje($user)
@@ -711,12 +713,25 @@ class TripsManager extends BaseManager
             return false;
         }
 
-        if ($user->id == $trip->user->id) {
+        if ($user && $user->is_admin) {
             return true;
         }
 
+        if ($user && (int) $user->id === (int) $trip->user_id) {
+            return true;
+        }
+
+        $driver = $trip->user;
+        // Accepted passengers may see detail when the driver is hidden from public search.
+        // Private/friends trips still follow friendship_type_id below; not expanded here.
+        if ($driver && $this->driverIsHiddenFromPublic($driver)) {
+            if (! $user || ! $this->userIsAcceptedPassengerOnTrip($user, $trip)) {
+                return false;
+            }
+        }
+
         if ($trip->needs_sellado == true && $trip->state !== Trip::STATE_READY) {
-            return false;
+            return (bool) ($user && $user->is_admin);
         }
 
         if ($trip->friendship_type_id == Trip::PRIVACY_PUBLIC) {
@@ -731,9 +746,25 @@ class TripsManager extends BaseManager
             return $friendsManager->areFriend($user, $trip->user, true);
         }
 
-        // [TODO] Faltaría saber si sos pasajero
-
         return false;
+    }
+
+    private function driverIsHiddenFromPublic(User $driver): bool
+    {
+        return ! $driver->active || $driver->banned;
+    }
+
+    private function userIsAcceptedPassengerOnTrip(User $user, Trip $trip): bool
+    {
+        if ($trip->relationLoaded('passengerAccepted')) {
+            return $trip->isPassenger($user);
+        }
+
+        return Passenger::query()
+            ->where('trip_id', $trip->id)
+            ->where('user_id', $user->id)
+            ->where('request_state', Passenger::STATE_ACCEPTED)
+            ->exists();
     }
 
     public function inviteFriends($user, $tripId, $friendIds)

@@ -13,9 +13,18 @@ use STS\Http\Controllers\Api\Admin\CarColorController as AdminCarColorController
 use STS\Http\Controllers\Api\Admin\CarController as AdminCarController;
 use STS\Http\Controllers\Api\Admin\CarModelController as AdminCarModelController;
 use STS\Http\Controllers\Api\Admin\ChangelogController as AdminChangelogController;
+use STS\Http\Controllers\Api\Admin\ClubCarpoolearMembersController as AdminClubCarpoolearMembersController;
+use STS\Http\Controllers\Api\Admin\DonationLedgerController as AdminDonationLedgerController;
+use STS\Http\Controllers\Api\Admin\DonationPaymentController as AdminDonationPaymentController;
+use STS\Http\Controllers\Api\Admin\DonationSubscriptionController as AdminDonationSubscriptionController;
+use STS\Http\Controllers\Api\Admin\DonationSummaryController as AdminDonationSummaryController;
+use STS\Http\Controllers\Api\Admin\DonationTierController as AdminDonationTierController;
+use STS\Http\Controllers\Api\Admin\IdentityVerificationReportController;
 use STS\Http\Controllers\Api\Admin\IdentityVerificationStatsController;
 use STS\Http\Controllers\Api\Admin\ImpersonationController as AdminImpersonationController;
+use STS\Http\Controllers\Api\Admin\IncomeReportController;
 use STS\Http\Controllers\Api\Admin\MaintenanceController;
+use STS\Http\Controllers\Api\Admin\ManualIdentityValidationCompletionsReportController;
 use STS\Http\Controllers\Api\Admin\ManualIdentityValidationController as AdminManualIdentityValidationController;
 use STS\Http\Controllers\Api\Admin\MercadoPagoRejectedValidationController as AdminMercadoPagoRejectedValidationController;
 use STS\Http\Controllers\Api\Admin\RatingController as AdminRatingController;
@@ -35,6 +44,7 @@ use STS\Http\Controllers\Api\v1\ConversationController;
 use STS\Http\Controllers\Api\v1\DataController;
 use STS\Http\Controllers\Api\v1\DebugController;
 use STS\Http\Controllers\Api\v1\DeviceController;
+use STS\Http\Controllers\Api\v1\DonationTierController;
 use STS\Http\Controllers\Api\v1\FriendsController;
 use STS\Http\Controllers\Api\v1\HealthController;
 use STS\Http\Controllers\Api\v1\IdentityVerificationClientEventController;
@@ -46,6 +56,7 @@ use STS\Http\Controllers\Api\v1\MercadoPagoOAuthController;
 use STS\Http\Controllers\Api\v1\NotificationController;
 use STS\Http\Controllers\Api\v1\OsrmProxyController;
 use STS\Http\Controllers\Api\v1\PassengerController;
+use STS\Http\Controllers\Api\v1\PlatformDonationController;
 use STS\Http\Controllers\Api\v1\RatingController;
 use STS\Http\Controllers\Api\v1\ReferencesController;
 use STS\Http\Controllers\Api\v1\RoutesController;
@@ -72,6 +83,13 @@ Route::middleware(['api'])->group(function () {
     Route::get('car-brands', [CarCatalogController::class, 'brands']);
     Route::get('car-brands/{carBrand}/models', [CarCatalogController::class, 'models']);
     Route::get('car-colors', [CarCatalogController::class, 'colors']);
+    Route::get('donation-tiers', [DonationTierController::class, 'index']);
+    Route::get('club-carpoolear/members', [\STS\Http\Controllers\Api\v1\ClubCarpoolearMembersController::class, 'index']);
+    Route::post('club-carpoolear/welcome-shown', [\STS\Http\Controllers\Api\v1\ClubCarpoolearMembersController::class, 'markWelcomeShown'])->middleware('logged');
+    Route::post('donations/checkout/once', [PlatformDonationController::class, 'checkoutOnce']);
+    Route::post('donations/checkout/monthly', [PlatformDonationController::class, 'checkoutMonthly']);
+    Route::post('donations/checkout/qr-order', [PlatformDonationController::class, 'checkoutQrOrder']);
+    Route::get('donations/payments/{payment}', [PlatformDonationController::class, 'paymentStatus']);
 
     Route::post('logout', [AuthController::class, 'logout']);
     Route::post('impersonate/stop', [ImpersonationStopController::class, 'stop'])->middleware('logged');
@@ -108,6 +126,7 @@ Route::middleware(['api'])->group(function () {
 
         Route::post('/', [UserController::class, 'create']);
         Route::get('/me', [UserController::class, 'show']);
+        Route::get('/me/donations', [PlatformDonationController::class, 'myDonations'])->middleware('logged');
         Route::get('/{id}/badges', [UserController::class, 'badges']);
         Route::get('/bank-data', [UserController::class, 'bankData']);
         Route::get('/terms', [UserController::class, 'terms']);
@@ -178,6 +197,8 @@ Route::middleware(['api'])->group(function () {
         Route::get('/{id?}', [TripController::class, 'show']);
         Route::post('/{id?}/changeSeats', [TripController::class, 'changeTripSeats']);
         Route::post('/{id}/invite-friends', [TripController::class, 'inviteFriends'])->middleware('throttle:trip-invite-friends');
+        Route::post('/{id}/sellado/qr-order', [TripController::class, 'createSelladoQrOrder']);
+        Route::post('/{id}/sellado/sync-payment', [TripController::class, 'syncSelladoPayment']);
         Route::post('/{id}/change-visibility', [TripController::class, 'changeVisibility']);
         Route::post('/price', [TripController::class, 'price']);
         Route::post('/trip-info', [TripController::class, 'getTripInfo']);
@@ -272,6 +293,7 @@ Route::middleware(['api'])->group(function () {
         });
         Route::middleware('can:admin.identity.stats')->group(function () {
             Route::get('identity-verification-stats', [IdentityVerificationStatsController::class, 'show']);
+            Route::get('identity-verification-report', [IdentityVerificationReportController::class, 'show']);
         });
         Route::middleware('can:admin.trips.excess_contribution')->group(function () {
             Route::get('trip-excess-contributions', [AdminTripExcessContributionController::class, 'index']);
@@ -284,6 +306,16 @@ Route::middleware(['api'])->group(function () {
             Route::apiResource('campaigns.milestones', CampaignMilestoneController::class);
             Route::apiResource('campaigns.donations', CampaignDonationController::class);
             Route::apiResource('campaigns.rewards', CampaignRewardController::class);
+        });
+        Route::middleware('can:admin.donations.manage')->group(function () {
+            Route::get('donation-tiers', [AdminDonationTierController::class, 'index']);
+            Route::put('donation-tiers/{donationTier}', [AdminDonationTierController::class, 'update']);
+            Route::post('donation-tiers/{donationTier}/apply-inflation', [AdminDonationTierController::class, 'applyInflation']);
+            Route::get('donation-payments', [AdminDonationPaymentController::class, 'index']);
+            Route::get('donation-subscriptions', [AdminDonationSubscriptionController::class, 'index']);
+            Route::get('donations/summary', [AdminDonationSummaryController::class, 'show']);
+            Route::get('donations/payments', [AdminDonationLedgerController::class, 'index']);
+            Route::get('club-carpoolear/members', [AdminClubCarpoolearMembersController::class, 'index']);
         });
         Route::middleware('can:admin.cars.catalog')->group(function () {
             Route::apiResource('cars', AdminCarController::class);
@@ -319,6 +351,7 @@ Route::middleware(['api'])->group(function () {
             Route::post('users/{user}/cars', [AdminCarController::class, 'storeForUser']);
         });
         Route::middleware('can:admin.identity.manual.review')->group(function () {
+            Route::get('manual-identity-validation-completions-report', [ManualIdentityValidationCompletionsReportController::class, 'show']);
             Route::get('manual-identity-validations', [AdminManualIdentityValidationController::class, 'index']);
             Route::get('manual-identity-validations/{id}/image/{type}', [AdminManualIdentityValidationController::class, 'image'])->where('type', 'front|back|selfie');
             Route::get('manual-identity-validations/{id}', [AdminManualIdentityValidationController::class, 'show']);
@@ -369,6 +402,7 @@ Route::middleware(['api'])->group(function () {
             Route::apiResource('support/reply-templates', AdminSupportReplyTemplateController::class)->except(['create', 'edit']);
         });
         Route::apiResource('changelogs', AdminChangelogController::class)->except(['create', 'edit'])->middleware('can:admin.changelogs.manage');
+        Route::get('income-report', [IncomeReportController::class, 'show'])->middleware('can:admin.income.report.view');
     });
 
     Route::post('campaigns/{campaign}/rewards/{reward}/purchase', [ApiCampaignRewardController::class, 'purchase'])->middleware('logged.optional');

@@ -15,9 +15,12 @@ class TripExcessContributionSort
         'from_town',
         'to_town',
         'seat_price_cents',
+        'maximum_seat_price_cents',
         'potential_seat_price_cents',
         'average_contribution_cents',
         'excess_contribution_percentage',
+        'suspected_contribution',
+        'phone_in_description',
         'has_private_note',
         'excess_contribution_support_tickets_count',
         'exceso_contribucion_status',
@@ -105,6 +108,9 @@ class TripExcessContributionSort
             case 'seat_price_cents':
                 $query->orderBy("{$table}.seat_price_cents", $direction);
                 break;
+            case 'maximum_seat_price_cents':
+                $query->orderBy("{$table}.maximum_trip_price_cents", $direction);
+                break;
             case 'potential_seat_price_cents':
                 $query
                     ->orderByRaw("{$table}.description_potential_seat_price_cents IS NULL")
@@ -119,6 +125,14 @@ class TripExcessContributionSort
                 $query
                     ->orderByRaw("{$table}.excess_contribution_percentage IS NULL")
                     ->orderBy("{$table}.excess_contribution_percentage", $direction);
+                break;
+            case 'suspected_contribution':
+                $query
+                    ->orderByRaw("{$table}.suspected_contribution IS NULL")
+                    ->orderBy("{$table}.suspected_contribution", $direction);
+                break;
+            case 'phone_in_description':
+                $query->orderBy("{$table}.phone_in_description", $direction);
                 break;
             case 'has_private_note':
                 self::joinUsers($query);
